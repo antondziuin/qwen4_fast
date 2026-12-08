@@ -20,6 +20,10 @@ This repository is a community fork of [**`chenwainuo/qwen4_fast`**](https://git
 6. **One-Command Hugging Face Launcher with Mandatory Disk Space Check (`tools/launch_hf.py`, `run_v2.ps1`, `run_t16.ps1`):**
    - Auto-downloads [`AntonDziuin/Qwen4-35B-A3B-GDN-SAPO-GGUF`](https://huggingface.co/AntonDziuin/Qwen4-35B-A3B-GDN-SAPO-GGUF) (`v2`) or [`AntonDziuin/Qwen4-35B-A3B-GDN-SAPO-Abliterated-GGUF`](https://huggingface.co/AntonDziuin/Qwen4-35B-A3B-GDN-SAPO-Abliterated-GGUF) (`t16`), deduplicates the shared `11.52 GB` `PLE-Q4` table + `RadixArk/Qwen4-35B-A3B-Dflash2` + Qwen4 `tokenizer-compat`, packs `.q4iq` atomically, and launches `tools/serve.py`.
    - **Always checks free disk space before downloading or packing** (per target drive/filesystem, with `2.0 GiB` safety headroom) and aborts cleanly with a clear shortfall table and `--models-dir` hint if space is insufficient.
+7. **Opt-In `ElasticKV` 3-Tier Dynamic Context (`--dynamic-ctx`: `csrc/elastic_kv.cuh`, `csrc/kernels_iq_{sm86,w4}.cuh`, `csrc/engine_iq.cu`, `tools/{serve,launch_hf}.py`):**
+   - Replaces static upfront `max_seq` allocation when `--dynamic-ctx` is enabled (stock static path remains 100% untouched by default). Starts at `0` KV pages and grows lazily on demand during prefill and generation up to `1M+` virtual tokens without restarting or truncating output.
+   - **3-Tier Paged Hierarchy (64-token 4 KiB-aligned pages):** **Tier 0 GPU VRAM** (pins Page 0 attention sinks + active tail) → **Tier 1 Pinned Zero-Copy UVA Host RAM** (full CUDA Graphs preserved with zero host sync!) → **Tier 2 NVMe SSD Swap** (`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE` on Windows / `O_DIRECT` on Linux, clean-page 0-write re-eviction, parallel sparse `fault_in_ssd_pages()`, mandatory 2 GiB free disk guard).
+   - Exposes `--kv-vram-mb`, `--kv-ram-mb`, `--kv-ssd-dir`, `--kv-ssd-mb`, `--kv-trim-idle`, `--auto-grow-output` (`max_new=0` until EOS), and live `GET /v1/kv-stats` + `/health` telemetry.
 
 ---
 
@@ -35,6 +39,16 @@ Measured with `qwen4_fast_iq.exe --max-seq 32768 --kv int8 --vram-reserve-mb 512
 | **Code Edit / Refactor** (`384` gen) | `137.7 t/s` | **`850.5 t/s`** (`14.22×` Hybrid) | `128.5 t/s` | **`518.2 t/s`** (`10.21×` Hybrid) | — |
 | **Prefill `pp2048`** | **`5,681.6 t/s`** | `222.8 t/s` (`3.62×` DF2) | **`5,513.9 t/s`** | `173.3 t/s` (`2.98×` DF2) | — |
 | **VRAM / Experts / RAM** | `15.1 GiB` peak · `96.7%` VRAM (`9,906/10,240`) · `13.3 GiB` RAM | — | `15.4 GiB` peak · `95.1%` VRAM (`9,737/10,240`) · `13.6 GiB` RAM | — | — |
+
+### `ElasticKV` (`--dynamic-ctx`) RTX 5080 16 GB Verification (`100% 0-DIFF` Across All 3 Tiers)
+
+| Test (`v2-UD-Graft` + `DFlash2`, `95.1%` experts in VRAM) | Context | Prefill | Decode (`Hybrid/DF2`) | Memory Tier Distribution | Result |
+|---|---:|---:|---:|---|:---:|
+| **4-Way Parity (Static == VRAM == UVA RAM == NVMe SSD)** (`INT8`) | `5,900` | `3,256 t/s` | **`232.0 t/s`** (RAM) · **`167.3 t/s`** (SSD) | Forced spill: `209` VRAM / `455` RAM / `276` SSD pg | **100% 0-DIFF PASS** |
+| **HTTP Dynamic Growth (`4K → 32K → 66K+`, `INT8`)** | `66,171` | `1,329 t/s` | **`171.4 t/s`** (`4.00×` acc) | `256 MiB` VRAM → live Tier 1 UVA RAM spill | **PASS** (`20/20` pytest) |
+| **Live 256K 50%-Depth Needle (`INT4`)** | `262,169` | `1,531 t/s` (`2.86m`) | **`129.4 t/s`** (`4.33×` acc) | `512 MiB` VRAM (`13,756` pg) + `1.0 GiB` UVA RAM (`27,214` pg) | **PASS** (`NEEDLE-256K-7391`) |
+| **Live 1M 50%-Depth Needle (`INT4`)** | **`1,000,015`** | `662 t/s` (`25.2m`) | **`120.1 t/s`** (`4.00×` acc) | `512 MiB` VRAM (`13,756` pg) + `5.22 GiB` UVA RAM (**91.2%** KV in RAM!) | **PASS** (`NEEDLE-1M-98421`) |
+| **GPU 1M 3-Tier Stress (`tests/test_elastic_kv.exe --only-1m`)** | **`1,048,576`** | `12.0 s` total | `fault_in`: `284.9 ms` (`5,120` pg) | `512 MiB` VRAM + `2.35 GiB` RAM + `3.23 GiB` NVMe (`94,730` writes) | **BIT-EXACT PASS** (`0` err) |
 
 ---
 
@@ -77,6 +91,9 @@ python tools/launch_hf.py --preset t16 --dry-run
 # Windows one-command launch (downloads missing files, packs .q4iq, serves OpenCode API on :18091):
 .\run_v2.ps1 -DeleteRawShard1
 .\run_t16.ps1 -DeleteRawShard1
+
+# Opt-in ElasticKV dynamic context up to 1M tokens (VRAM -> UVA RAM -> NVMe SSD):
+.\run_v2.ps1 -DynamicCtx -KvVramMb 512 -KvRamMb 16384 -KvSsdDir "C:\tmp_qwen4_fast\kv_swap" -KvSsdMb 32768 -AutoGrowOutput
 
 # Cross-platform launch pointing to a specific NVMe drive:
 python tools/launch_hf.py --preset v2 --models-dir /path/to/nvme/qwen4_fast --delete-raw-shard1

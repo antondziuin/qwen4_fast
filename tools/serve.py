@@ -8,10 +8,12 @@ Zero extra dependencies beyond `transformers` / `tokenizers` / `jinja2` already 
 
 Supports:
   - GET  /health
+  - GET  /v1/kv-stats
   - GET  /v1/models
   - POST /v1/chat/completions (streaming SSE + non-streaming JSON)
   - Qwen4 <think>...</think> -> OpenAI `reasoning_content`
   - Qwen4 <tool_call><function=...><parameter=...> -> OpenAI `tool_calls` (multi-turn safe)
+  - Optional 3-tier ElasticKV (`--dynamic-ctx`) telemetry and `--auto-grow-output` (`max_new=0`)
 """
 from __future__ import annotations
 
@@ -79,6 +81,12 @@ def build_default_engine_cmd(
     max_seq: Optional[int],
     kv_mode: Optional[str],
     expert_profile: Optional[str],
+    dynamic_ctx: bool = False,
+    kv_vram_mb: int = -1,
+    kv_ram_mb: int = -1,
+    kv_ssd_dir: str = "",
+    kv_ssd_mb: int = 0,
+    kv_trim_idle: bool = False,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB expert profile."""
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
@@ -119,7 +127,6 @@ def build_default_engine_cmd(
     binary = iq_bin
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
-    seq = max_seq or 65536
     if kv_mode:
         kv = kv_mode
     elif vram_mb >= 22000:
@@ -132,10 +139,31 @@ def build_default_engine_cmd(
         "--model", str(models_dir / "iq3_xxs" / "qwen4_iq.q4iq"),
         "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
         "--dflash", str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
-        "--max-seq", str(seq),
-        "--kv", kv,
-        "--serve-stdin",
     ]
+    if max_seq is not None:
+        cmd.extend(["--max-seq", str(max_seq)])
+        seq_label = str(max_seq)
+    elif not dynamic_ctx:
+        cmd.extend(["--max-seq", "65536"])
+        seq_label = "65536"
+    else:
+        seq_label = "dynamic"
+
+    cmd.extend(["--kv", kv])
+    if dynamic_ctx:
+        cmd.append("--dynamic-ctx")
+        if kv_vram_mb != -1:
+            cmd.extend(["--kv-vram-mb", str(kv_vram_mb)])
+        if kv_ram_mb != -1:
+            cmd.extend(["--kv-ram-mb", str(kv_ram_mb)])
+        if kv_ssd_dir:
+            cmd.extend(["--kv-ssd-dir", kv_ssd_dir])
+        if kv_ssd_mb > 0:
+            cmd.extend(["--kv-ssd-mb", str(kv_ssd_mb)])
+        if kv_trim_idle:
+            cmd.append("--kv-trim-idle")
+
+    cmd.append("--serve-stdin")
     prof = expert_profile
     if not prof and 0 < vram_mb < 15000:
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -146,7 +174,8 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
-    desc = f"iq3_xxs (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+    dyn_tag = ", dynamic_ctx=on" if dynamic_ctx else ""
+    desc = f"iq3_xxs (kv={kv}, max_seq={seq_label}{dyn_tag}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
 
 
@@ -322,12 +351,57 @@ class IncrementalDecoder:
         return ""
 
 
+def default_kv_stats(dynamic_ctx: bool = False) -> Dict[str, Any]:
+    return {
+        "dynamic_ctx": bool(dynamic_ctx),
+        "active_tokens": 0,
+        "vram_pages": 0,
+        "ram_pages": 0,
+        "ssd_pages": 0,
+        "vram_evictions": 0,
+        "ram_evictions": 0,
+        "ssd_reads": 0,
+        "ssd_writes": 0,
+        "vram_mb": 0.0,
+        "ram_mb": 0.0,
+        "ssd_mb": 0.0,
+        "max_tokens_capacity": 0,
+    }
+
+
+def parse_kv_stats_line(line: str, dynamic_ctx: bool = True) -> Optional[Dict[str, Any]]:
+    """Parse an engine `KV ...` telemetry line into the standardized JSON dict."""
+    parts = line.strip().split()
+    if len(parts) < 13 or parts[0] != "KV":
+        return None
+    try:
+        return {
+            "dynamic_ctx": bool(dynamic_ctx),
+            "active_tokens": int(parts[1]),
+            "vram_pages": int(parts[2]),
+            "ram_pages": int(parts[3]),
+            "ssd_pages": int(parts[4]),
+            "vram_evictions": int(parts[5]),
+            "ram_evictions": int(parts[6]),
+            "ssd_reads": int(parts[7]),
+            "ssd_writes": int(parts[8]),
+            "vram_mb": float(parts[9]),
+            "ram_mb": float(parts[10]),
+            "ssd_mb": float(parts[11]),
+            "max_tokens_capacity": int(parts[12]),
+        }
+    except ValueError:
+        return None
+
+
 class EngineWorker:
     """Thread-safe manager around the persistent `--serve-stdin` CUDA engine process."""
 
-    def __init__(self, cmd: List[str], default_mode: str = "hybrid"):
+    def __init__(self, cmd: List[str], default_mode: str = "hybrid", dynamic_ctx: Optional[bool] = None):
         self.cmd = cmd
         self.default_mode = default_mode
+        self.dynamic_ctx = bool(dynamic_ctx) if dynamic_ctx is not None else ("--dynamic-ctx" in cmd)
+        self.last_kv_stats: Dict[str, Any] = default_kv_stats(self.dynamic_ctx)
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = threading.Lock()
         self.start()
@@ -367,6 +441,36 @@ class EngineWorker:
                 self.proc.kill()
         self.proc = None
 
+    def query_kv_stats(self) -> Dict[str, Any]:
+        """Query live ElasticKV tier stats via `KVSTATS`, or return cached `last_kv_stats` if busy."""
+        if not self.lock.acquire(blocking=False):
+            return dict(self.last_kv_stats)
+        try:
+            if self.proc is None or self.proc.poll() is not None:
+                return dict(self.last_kv_stats)
+            assert self.proc.stdin is not None and self.proc.stdout is not None
+            try:
+                self.proc.stdin.write("KVSTATS\n")
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                return dict(self.last_kv_stats)
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    return dict(self.last_kv_stats)
+                s = line.strip()
+                if not s:
+                    continue
+                if s.startswith("KV "):
+                    parsed = parse_kv_stats_line(s, dynamic_ctx=self.dynamic_ctx)
+                    if parsed is not None:
+                        self.last_kv_stats = parsed
+                    return dict(self.last_kv_stats)
+                if s.startswith("ERR "):
+                    return dict(self.last_kv_stats)
+        finally:
+            self.lock.release()
+
     def stream_tokens(
         self,
         prompt_ids: List[int],
@@ -376,7 +480,7 @@ class EngineWorker:
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
-        ending with ('done', stats_dict) or raising RuntimeError on ERR.
+        ending with ('done', stats_dict) or raising RuntimeError/ValueError on crash/ERR.
         """
         use_mode = mode or self.default_mode
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
@@ -408,6 +512,10 @@ class EngineWorker:
                 if s.startswith("T "):
                     ids = [int(x) for x in s[2:].split(",") if x]
                     yield ("tokens", ids)
+                elif s.startswith("KV "):
+                    parsed = parse_kv_stats_line(s, dynamic_ctx=self.dynamic_ctx)
+                    if parsed is not None:
+                        self.last_kv_stats = parsed
                 elif s.startswith("DONE "):
                     parts = s.split()
                     stats = {
@@ -431,6 +539,8 @@ class ServerContext:
         default_reasoning_effort: str,
         default_max_tokens: int,
         backend_desc: str,
+        auto_grow_output: bool = False,
+        dynamic_ctx: Optional[bool] = None,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -438,6 +548,8 @@ class ServerContext:
         self.default_reasoning_effort = default_reasoning_effort
         self.default_max_tokens = default_max_tokens
         self.backend_desc = backend_desc
+        self.auto_grow_output = bool(auto_grow_output)
+        self.dynamic_ctx = bool(dynamic_ctx) if dynamic_ctx is not None else bool(getattr(worker, "dynamic_ctx", False))
 
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
         def tok_id(tok_str: str, fallback: int) -> int:
@@ -615,7 +727,13 @@ def make_handler(ctx: ServerContext):
                     "status": "ok",
                     "model": ctx.model_id,
                     "backend": ctx.backend_desc,
+                    "dynamic_ctx": ctx.dynamic_ctx,
+                    "auto_grow_output": ctx.auto_grow_output,
+                    "kv_stats": ctx.worker.query_kv_stats(),
                 })
+                return
+            if path in ("/v1/kv-stats", "/kv-stats"):
+                self._send_json(200, ctx.worker.query_kv_stats())
                 return
             if path in ("/v1/models", "/models"):
                 now = int(time.time())
@@ -662,11 +780,20 @@ def make_handler(ctx: ServerContext):
             tools = body.get("tools")
             stream = bool(body.get("stream", False))
             include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
-            max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or ctx.default_max_tokens
-            try:
-                max_tokens = max(1, int(max_tokens))
-            except Exception:
-                max_tokens = ctx.default_max_tokens
+            raw_max_tokens = body.get("max_completion_tokens")
+            if raw_max_tokens is None:
+                raw_max_tokens = body.get("max_tokens")
+            if raw_max_tokens is None:
+                max_tokens = 0 if ctx.auto_grow_output else ctx.default_max_tokens
+            else:
+                try:
+                    parsed_mt = int(raw_max_tokens)
+                    if parsed_mt == 0 and (ctx.auto_grow_output or ctx.dynamic_ctx):
+                        max_tokens = 0
+                    else:
+                        max_tokens = max(1, parsed_mt)
+                except Exception:
+                    max_tokens = 0 if ctx.auto_grow_output else ctx.default_max_tokens
 
             raw_stops = body.get("stop")
             stop_strings: List[str] = []
@@ -866,7 +993,9 @@ def make_handler(ctx: ServerContext):
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
                     finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                elif hit_eos_token or hit_stop_string:
+                    finish_reason = "stop"
+                elif max_tokens > 0 and comp_tokens < max_tokens:
                     finish_reason = "stop"
                 else:
                     finish_reason = "length"
@@ -897,6 +1026,10 @@ def make_handler(ctx: ServerContext):
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
                     f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
                 )
+            except ValueError as e:
+                sys.stderr.write(f"[error] stream invalid request: {e}\n")
+                if client_alive:
+                    self._send_sse({"error": {"message": str(e), "type": "invalid_request_error"}})
             except Exception as e:
                 sys.stderr.write(f"[error] stream failed: {e}\n")
                 if client_alive:
@@ -985,7 +1118,9 @@ def make_handler(ctx: ServerContext):
             comp_tokens = stats.get("completion_tokens", 0)
             if tool_calls:
                 finish_reason = "tool_calls"
-            elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+            elif hit_eos_token or hit_stop_string:
+                finish_reason = "stop"
+            elif max_tokens > 0 and comp_tokens < max_tokens:
                 finish_reason = "stop"
             else:
                 finish_reason = "length"
@@ -1038,6 +1173,13 @@ def main() -> None:
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
+    ap.add_argument("--dynamic-ctx", action="store_true", help="Enable 3-tier ElasticKV dynamic context (VRAM + Pinned RAM + NVMe SSD)")
+    ap.add_argument("--kv-vram-mb", type=int, default=-1, help="Tier 0 VRAM KV budget in MiB (-1 = auto)")
+    ap.add_argument("--kv-ram-mb", type=int, default=-1, help="Tier 1 Pinned UVA RAM KV budget in MiB (-1 = auto, 0 = off)")
+    ap.add_argument("--kv-ssd-dir", default="", help="Tier 2 NVMe SSD KV swap directory (empty = off)")
+    ap.add_argument("--kv-ssd-mb", type=int, default=0, help="Tier 2 NVMe SSD KV swap limit in MiB (default: 32768 when dir set)")
+    ap.add_argument("--kv-trim-idle", action="store_true", help="Trim idle Tier 1/2 KV slabs between requests")
+    ap.add_argument("--auto-grow-output", action="store_true", help="When client omits max_tokens, send max_new=0 so output grows dynamically until EOS")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
@@ -1072,9 +1214,16 @@ def main() -> None:
             max_seq=args.max_seq,
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
+            dynamic_ctx=args.dynamic_ctx,
+            kv_vram_mb=args.kv_vram_mb,
+            kv_ram_mb=args.kv_ram_mb,
+            kv_ssd_dir=args.kv_ssd_dir,
+            kv_ssd_mb=args.kv_ssd_mb,
+            kv_trim_idle=args.kv_trim_idle,
         )
 
-    worker = EngineWorker(cmd, default_mode=args.mode)
+    effective_dynamic_ctx = bool(args.dynamic_ctx or ("--dynamic-ctx" in cmd))
+    worker = EngineWorker(cmd, default_mode=args.mode, dynamic_ctx=effective_dynamic_ctx)
     ctx = ServerContext(
         worker=worker,
         tokenizer=tokenizer,
@@ -1082,6 +1231,8 @@ def main() -> None:
         default_reasoning_effort=args.reasoning_effort,
         default_max_tokens=args.max_tokens,
         backend_desc=backend_desc,
+        auto_grow_output=args.auto_grow_output,
+        dynamic_ctx=effective_dynamic_ctx,
     )
 
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(ctx))

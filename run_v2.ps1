@@ -11,16 +11,23 @@ param(
     [string]$BindHost = "127.0.0.1",
     [string]$ModelsDir = "",
     [string]$CacheDir = "",
-    [int]$MaxSeq = 32768,
+    [int]$MaxSeq = 65536,
     [ValidateSet("bf16", "int8", "int4")]
     [string]$Kv = "int8",
     [ValidateSet("xhigh", "high", "low", "off")]
     [string]$ReasoningEffort = "low",
     [ValidateSet("hybrid", "dflash2", "nospec")]
     [string]$Mode = "hybrid",
-    [int]$VramReserveMb = 512,
+    [int]$VramReserveMb = 768,
     [int]$MaxTokens = 16384,
     [string]$ModelId = "qwen4-fast-v2",
+    [switch]$DynamicCtx,
+    [int]$KvVramMb = -1,
+    [int]$KvRamMb = -1,
+    [string]$KvSsdDir = "",
+    [int]$KvSsdMb = 0,
+    [switch]$KvTrimIdle,
+    [switch]$AutoGrowOutput,
     [switch]$DeleteRawShard1,
     [switch]$DryRun,
     [switch]$OpenBrowser
@@ -49,7 +56,6 @@ $PyArgs = @(
     "--preset", "v2",
     "--host", $BindHost,
     "--port", "$Port",
-    "--max-seq", "$MaxSeq",
     "--kv", $Kv,
     "--reasoning-effort", $ReasoningEffort,
     "--mode", $Mode,
@@ -57,8 +63,20 @@ $PyArgs = @(
     "--max-tokens", "$MaxTokens",
     "--model-id", $ModelId
 )
+if (-not $DynamicCtx -or $PSBoundParameters.ContainsKey("MaxSeq")) {
+    $PyArgs += @("--max-seq", "$MaxSeq")
+}
 if ($ModelsDir)       { $PyArgs += @("--models-dir", $ModelsDir) }
 if ($CacheDir)        { $PyArgs += @("--cache-dir", $CacheDir) }
+if ($DynamicCtx) {
+    $PyArgs += "--dynamic-ctx"
+    if ($KvVramMb -ne -1) { $PyArgs += @("--kv-vram-mb", "$KvVramMb") }
+    if ($KvRamMb -ne -1)  { $PyArgs += @("--kv-ram-mb", "$KvRamMb") }
+    if ($KvSsdDir)        { $PyArgs += @("--kv-ssd-dir", $KvSsdDir) }
+    if ($KvSsdMb -gt 0)   { $PyArgs += @("--kv-ssd-mb", "$KvSsdMb") }
+    if ($KvTrimIdle)      { $PyArgs += "--kv-trim-idle" }
+}
+if ($AutoGrowOutput)  { $PyArgs += "--auto-grow-output" }
 if ($DeleteRawShard1) { $PyArgs += "--delete-raw-shard1" }
 if ($DryRun)          { $PyArgs += "--dry-run" }
 if ($OpenBrowser)     { $PyArgs += "--open" }

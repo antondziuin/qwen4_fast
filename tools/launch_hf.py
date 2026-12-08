@@ -29,9 +29,11 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+MIB = 1024 ** 2
 GIB = 1024 ** 3
 SAFETY_HEADROOM_BYTES = 2 * GIB
 PRE_PACK_HEADROOM_BYTES = 1 * GIB
+DEFAULT_KV_SSD_MB = 32768
 
 SHARED_PLE_FILENAME = "Qwen4-35B-A3B-PLE-IQ4_NL.gguf"
 SHARED_PLE_BYTES = 11_520_258_240
@@ -261,6 +263,9 @@ def compute_disk_plan(
     paths: ResolvedPaths,
     remote_sizes: Optional[Dict[str, int]] = None,
     delete_raw_shard1: bool = False,
+    dynamic_ctx: bool = False,
+    kv_ssd_dir: str = "",
+    kv_ssd_mb: int = 0,
 ) -> List[DiskItem]:
     """Compute exact remaining bytes needed on disk, skipping any artifacts already present locally."""
     rs = remote_sizes or {}
@@ -336,6 +341,18 @@ def compute_disk_plan(
             already_present=tok_ready,
         )
     )
+    if dynamic_ctx and kv_ssd_dir:
+        eff_ssd_mb = kv_ssd_mb if kv_ssd_mb > 0 else DEFAULT_KV_SSD_MB
+        ssd_path = Path(kv_ssd_dir).expanduser().resolve()
+        items.append(
+            DiskItem(
+                f"ElasticKV Tier 2 SSD swap ({eff_ssd_mb} MiB)",
+                ssd_path,
+                eff_ssd_mb * MIB,
+                already_present=False,
+                temporary=True,
+            )
+        )
     return items
 
 
@@ -555,12 +572,41 @@ def build_serve_invocation(
     ]
     if profile_bin.is_file():
         engine_parts.extend(["--expert-profile", f'"{profile_bin}"'])
+
+    dynamic_ctx = bool(getattr(args, "dynamic_ctx", False))
+    kv_vram_mb = int(getattr(args, "kv_vram_mb", -1))
+    kv_ram_mb = int(getattr(args, "kv_ram_mb", -1))
+    kv_ssd_dir = str(getattr(args, "kv_ssd_dir", "") or "")
+    kv_ssd_mb = int(getattr(args, "kv_ssd_mb", 0))
+    kv_trim_idle = bool(getattr(args, "kv_trim_idle", False))
+    auto_grow_output = bool(getattr(args, "auto_grow_output", False))
+
+    if args.max_seq is not None:
+        engine_parts.extend(["--max-seq", str(args.max_seq)])
+    elif not dynamic_ctx:
+        engine_parts.extend(["--max-seq", "32768"])
+
     engine_parts.extend([
-        "--max-seq", str(args.max_seq),
         "--kv", args.kv,
         "--vram-reserve-mb", str(args.vram_reserve_mb),
-        "--serve-stdin",
     ])
+    if dynamic_ctx:
+        engine_parts.append("--dynamic-ctx")
+        if kv_vram_mb != -1:
+            engine_parts.extend(["--kv-vram-mb", str(kv_vram_mb)])
+        if kv_ram_mb != -1:
+            engine_parts.extend(["--kv-ram-mb", str(kv_ram_mb)])
+        if kv_ssd_dir:
+            ssd_path = Path(kv_ssd_dir).expanduser().resolve()
+            engine_parts.extend(["--kv-ssd-dir", f'"{ssd_path}"'])
+            eff_ssd_mb = kv_ssd_mb if kv_ssd_mb > 0 else DEFAULT_KV_SSD_MB
+            engine_parts.extend(["--kv-ssd-mb", str(eff_ssd_mb)])
+        elif kv_ssd_mb > 0:
+            engine_parts.extend(["--kv-ssd-mb", str(kv_ssd_mb)])
+        if kv_trim_idle:
+            engine_parts.append("--kv-trim-idle")
+
+    engine_parts.append("--serve-stdin")
     engine_cmd = " ".join(engine_parts)
 
     serve_cmd = [
@@ -574,6 +620,22 @@ def build_serve_invocation(
         "--max-tokens", str(args.max_tokens),
         "--engine-cmd", engine_cmd,
     ]
+    if dynamic_ctx:
+        serve_cmd.append("--dynamic-ctx")
+        if kv_vram_mb != -1:
+            serve_cmd.extend(["--kv-vram-mb", str(kv_vram_mb)])
+        if kv_ram_mb != -1:
+            serve_cmd.extend(["--kv-ram-mb", str(kv_ram_mb)])
+        if kv_ssd_dir:
+            serve_cmd.extend(["--kv-ssd-dir", str(Path(kv_ssd_dir).expanduser().resolve())])
+            eff_ssd_mb = kv_ssd_mb if kv_ssd_mb > 0 else DEFAULT_KV_SSD_MB
+            serve_cmd.extend(["--kv-ssd-mb", str(eff_ssd_mb)])
+        elif kv_ssd_mb > 0:
+            serve_cmd.extend(["--kv-ssd-mb", str(kv_ssd_mb)])
+        if kv_trim_idle:
+            serve_cmd.append("--kv-trim-idle")
+    if auto_grow_output:
+        serve_cmd.append("--auto-grow-output")
     if args.open:
         serve_cmd.append("--open")
     return serve_cmd
@@ -595,8 +657,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--offline", action="store_true", help="Skip live HF metadata API query during --dry-run (use built-in exact byte sizes)")
     ap.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=18091, help="HTTP bind port (default: 18091)")
-    ap.add_argument("--max-seq", type=int, default=32768, help="Max context window (default: 32768)")
+    ap.add_argument("--max-seq", type=int, default=None, help="Max context window (default: 32768 static, or 1M virtual ceiling with --dynamic-ctx)")
     ap.add_argument("--kv", choices=["bf16", "int8", "int4"], default="int8", help="KV cache precision (default: int8)")
+    ap.add_argument("--dynamic-ctx", action="store_true", help="Enable 3-tier ElasticKV dynamic context (VRAM + Pinned RAM + NVMe SSD)")
+    ap.add_argument("--kv-vram-mb", type=int, default=-1, help="Tier 0 VRAM KV budget in MiB (-1 = auto)")
+    ap.add_argument("--kv-ram-mb", type=int, default=-1, help="Tier 1 Pinned UVA RAM KV budget in MiB (-1 = auto, 0 = off)")
+    ap.add_argument("--kv-ssd-dir", default="", help="Tier 2 NVMe SSD KV swap directory (empty = off)")
+    ap.add_argument("--kv-ssd-mb", type=int, default=0, help="Tier 2 NVMe SSD KV swap limit in MiB (default: 32768 when --kv-ssd-dir is set)")
+    ap.add_argument("--kv-trim-idle", action="store_true", help="Trim idle Tier 1/2 KV slabs between requests")
+    ap.add_argument("--auto-grow-output", action="store_true", help="When client omits max_tokens, grow output dynamically until EOS (max_new=0)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="low", help="Default Qwen4 reasoning effort (default: low)")
     ap.add_argument("--vram-reserve-mb", type=int, default=512, help="VRAM headroom reserved for OS/WDDM in MiB (default: 512)")
@@ -630,7 +699,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif not dry and needs_any:
                 print(f"[warn] Live HF metadata check failed ({exc}); using verified built-in file sizes.", flush=True)
 
-    items = compute_disk_plan(preset, paths, remote_sizes=remote_sizes, delete_raw_shard1=args.delete_raw_shard1)
+    items = compute_disk_plan(
+        preset,
+        paths,
+        remote_sizes=remote_sizes,
+        delete_raw_shard1=args.delete_raw_shard1,
+        dynamic_ctx=args.dynamic_ctx,
+        kv_ssd_dir=args.kv_ssd_dir,
+        kv_ssd_mb=args.kv_ssd_mb,
+    )
     checks = check_disk_space(items)
     print_disk_report(preset, paths, checks, delete_raw=args.delete_raw_shard1)
     abort_if_insufficient(checks, preset.key)
@@ -643,6 +720,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"  Engine binary : {engine_bin} ({'FOUND' if engine_bin.is_file() else 'NOT BUILT YET'})", flush=True)
         print(f"  HF Source     : https://huggingface.co/{preset.repo_id}", flush=True)
         print(f"  Endpoint      : http://{args.host}:{args.port}/v1 (model={args.model_id or preset.model_id})", flush=True)
+        if args.dynamic_ctx or args.auto_grow_output:
+            vram_s = "auto" if args.kv_vram_mb == -1 else f"{args.kv_vram_mb} MiB"
+            ram_s = "auto" if args.kv_ram_mb == -1 else ("off" if args.kv_ram_mb == 0 else f"{args.kv_ram_mb} MiB")
+            if args.dynamic_ctx and args.kv_ssd_dir:
+                eff_ssd_mb = args.kv_ssd_mb if args.kv_ssd_mb > 0 else DEFAULT_KV_SSD_MB
+                ssd_s = f"{Path(args.kv_ssd_dir).expanduser().resolve()} ({eff_ssd_mb} MiB + 2.00 GiB headroom)"
+            else:
+                ssd_s = "off"
+            print(
+                f"  ElasticKV     : {'ENABLED' if args.dynamic_ctx else 'static'} "
+                f"(VRAM={vram_s}, RAM={ram_s}, SSD={ssd_s}, "
+                f"trim_idle={'on' if args.kv_trim_idle else 'off'}, "
+                f"auto_grow_output={'on' if args.auto_grow_output else 'off'})",
+                flush=True,
+            )
         print("  Result        : PASS (sufficient disk space)", flush=True)
         return 0
 

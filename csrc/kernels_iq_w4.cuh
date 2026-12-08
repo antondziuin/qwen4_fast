@@ -1843,6 +1843,216 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     }
 }
 
+// Paged GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 KV, 0-diff with flat!)
+template<int KV_MODE>
+__global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
+    const __nv_bfloat16* __restrict__ Q,
+    uint8_t* const* __restrict__ kv_page_ptrs,
+    const int* __restrict__ topk_grp,
+    float* __restrict__ part_O,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits
+) {
+    int b  = blockIdx.x;
+    int kh = blockIdx.y;
+    int sp = blockIdx.z;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int gid = lane >> 2;
+    int gth = lane & 3;
+    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+
+    int valid_len   = base_pos + b + 1;
+    int tail_start  = valid_len & ~3;
+    int tail_len    = valid_len - tail_start;
+    int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
+    int n_items     = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
+    int chunk = (n_items + n_splits - 1) / n_splits;
+    int i0 = sp * chunk, i1 = min(n_items, i0 + chunk);
+
+    __shared__ half  sQ[8][264];
+    __shared__ half  sK[16][264];
+    __shared__ half  sV[16][264];
+    __shared__ float sS_part[4][16][8];
+    __shared__ float sS[16][8];
+    __shared__ half  sP[8][24];
+    __shared__ float s_alpha[8];
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ int   s_pos[16];
+    __shared__ const uint8_t* s_pg[16];
+
+    for (int idx = tid; idx < 8 * 32; idx += 128) {
+        int qh_l = idx >> 5, c = (idx & 31) * 8;
+        uint4 qv = *reinterpret_cast<const uint4*>(Q + ((size_t)b * 16 + kh * 8 + qh_l) * 256 + c);
+        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        half2 h[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(q2[j]);
+            h[j] = __floats2half2_rn(f.x * 0.0625f, f.y * 0.0625f);
+        }
+        *reinterpret_cast<uint4*>(&sQ[qh_l][c]) = *reinterpret_cast<const uint4*>(h);
+    }
+    if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
+    __syncthreads();
+
+    float acc_o[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+    int d_base = wid * 64;
+    const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
+    const auto lay = get_kv_page_layout(KV_MODE);
+
+    for (int ii = i0; ii < i1; ii += 16) {
+        if (tid < 16) {
+            int idx = ii + tid, pos = -1;
+            if (idx < i1) {
+                if (grp_ptr != nullptr) {
+                    if (idx < n_grp_items * 4) { int g = grp_ptr[idx >> 2]; if (g >= 0) pos = (g << 2) + (idx & 3); }
+                    else pos = tail_start + (idx - n_grp_items * 4);
+                } else pos = idx;
+            }
+            int vp = (pos >= 0 && pos < valid_len) ? pos : -1;
+            s_pos[tid] = vp;
+            s_pg[tid]  = (vp >= 0) ? kv_page_ptrs[vp >> KV_PAGE_SHIFT] : nullptr;
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            int kt = idx >> 5, c = (idx & 31) * 8;
+            int pos = s_pos[kt];
+            if (pos >= 0) {
+                const uint8_t* pg = s_pg[kt];
+                int loc = pos & KV_PAGE_MASK;
+                size_t kv_base = (size_t)loc * 2 + kh;
+                half2 hk[4], hv[4];
+                if constexpr (KV_MODE == 0) {
+                    uint4 ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pg + lay.k_off) + kv_base * 256 + c);
+                    uint4 vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(pg + lay.v_off) + kv_base * 256 + c);
+                    const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&ku);
+                    const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vu);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 fk = __bfloat1622float2(kp[j]), fv = __bfloat1622float2(vp[j]);
+                        hk[j] = __floats2half2_rn(fk.x, fk.y);
+                        hv[j] = __floats2half2_rn(fv.x, fv.y);
+                    }
+                } else if constexpr (KV_MODE == 1) {
+                    int blk32 = c >> 5;
+                    float ksc = __half2float(reinterpret_cast<const half*>(pg + lay.ks_off)[kv_base * 8 + blk32]);
+                    float vsc = __half2float(reinterpret_cast<const half*>(pg + lay.vs_off)[kv_base * 8 + blk32]);
+                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(pg + lay.k_off) + kv_base * 256 + c);
+                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(pg + lay.v_off) + kv_base * 256 + c);
+                    const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
+                    const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        hk[j] = __floats2half2_rn((float)kp[2*j] * ksc, (float)kp[2*j+1] * ksc);
+                        hv[j] = __floats2half2_rn((float)vp[2*j] * vsc, (float)vp[2*j+1] * vsc);
+                    }
+                } else {
+                    int blk32 = c >> 5;
+                    float ksc = __half2float(reinterpret_cast<const half*>(pg + lay.ks_off)[kv_base * 8 + blk32]);
+                    float vsc = __half2float(reinterpret_cast<const half*>(pg + lay.vs_off)[kv_base * 8 + blk32]);
+                    uint32_t kw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pg + lay.k_off) + kv_base * 128 + (c >> 1));
+                    uint32_t vw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(pg + lay.v_off) + kv_base * 128 + (c >> 1));
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);
+                        uint8_t vb = (uint8_t)((vw >> (j * 8)) & 0xFFu);
+                        hk[j] = __floats2half2_rn((float)((int)(kb & 0xF) - 8) * ksc, (float)((int)(kb >> 4) - 8) * ksc);
+                        hv[j] = __floats2half2_rn((float)((int)(vb & 0xF) - 8) * vsc, (float)((int)(vb >> 4) - 8) * vsc);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&sK[kt][c]) = *reinterpret_cast<const uint4*>(hk);
+                *reinterpret_cast<uint4*>(&sV[kt][c]) = *reinterpret_cast<const uint4*>(hv);
+            } else {
+                *reinterpret_cast<uint4*>(&sK[kt][c]) = make_uint4(0,0,0,0);
+                *reinterpret_cast<uint4*>(&sV[kt][c]) = make_uint4(0,0,0,0);
+            }
+        }
+        __syncthreads();
+
+        float sc[4] = {0,0,0,0};
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            int c0 = d_base + kk + gth * 2, c1 = c0 + 8;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sK[gid    ][c0]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sK[gid + 8][c0]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sK[gid    ][c1]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sK[gid + 8][c1]);
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sQ[gid][c0]);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sQ[gid][c1]);
+            mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3], a0, a1, a2, a3, b0, b1);
+        }
+        sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
+        sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
+        __syncthreads();
+        {
+            int kv_r = tid >> 3, qh_l = tid & 7;
+            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+            sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
+        }
+        __syncthreads();
+
+        if (tid < 8) {
+            int qh_l = tid;
+            float m_old = s_m[qh_l], m_new = m_old;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
+            float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+            float l_add = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
+                sP[qh_l][k] = __float2half(p);
+                l_add += p;
+            }
+            s_alpha[qh_l] = alpha;
+            s_m[qh_l] = m_new;
+            s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+        }
+        __syncthreads();
+
+        float al0 = s_alpha[2*gth + 0], al1 = s_alpha[2*gth + 1];
+        uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2]);
+        uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2 + 8]);
+        #pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            acc_o[im][0] *= al0; acc_o[im][1] *= al1;
+            acc_o[im][2] *= al0; acc_o[im][3] *= al1;
+            int d0 = d_base + im * 16 + gid, d1 = d0 + 8;
+            int k0 = gth * 2, k1 = k0 + 8;
+            half2 hv0 = __halves2half2(sV[k0][d0], sV[k0+1][d0]);
+            half2 hv1 = __halves2half2(sV[k0][d1], sV[k0+1][d1]);
+            half2 hv2 = __halves2half2(sV[k1][d0], sV[k1+1][d0]);
+            half2 hv3 = __halves2half2(sV[k1][d1], sV[k1+1][d1]);
+            uint32_t va0 = *reinterpret_cast<const uint32_t*>(&hv0);
+            uint32_t va1 = *reinterpret_cast<const uint32_t*>(&hv1);
+            uint32_t va2 = *reinterpret_cast<const uint32_t*>(&hv2);
+            uint32_t va3 = *reinterpret_cast<const uint32_t*>(&hv3);
+            mma_m16n8k16_f16(acc_o[im][0], acc_o[im][1], acc_o[im][2], acc_o[im][3], va0, va1, va2, va3, pb0, pb1);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        int d0 = d_base + im * 16 + gid, d1 = d0 + 8;
+        int q0 = kh * 8 + 2 * gth + 0, q1 = q0 + 1;
+        part_O[(((size_t)b * 16 + q0) * n_splits + sp) * 256 + d0] = acc_o[im][0];
+        part_O[(((size_t)b * 16 + q1) * n_splits + sp) * 256 + d0] = acc_o[im][1];
+        part_O[(((size_t)b * 16 + q0) * n_splits + sp) * 256 + d1] = acc_o[im][2];
+        part_O[(((size_t)b * 16 + q1) * n_splits + sp) * 256 + d1] = acc_o[im][3];
+    }
+    if (tid < 8) {
+        size_t oi = ((size_t)b * 16 + kh * 8 + tid) * n_splits + sp;
+        part_m[oi] = s_m[tid];
+        part_l[oi] = s_l[tid];
+    }
+}
+
 // ============================================================================
 // 6. Zero-Stack Arbitrary-Length GDN Conv1D Commit (acc_len = 1..64!)
 // ============================================================================
@@ -2747,6 +2957,97 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
         int col0 = gb + 2 * gth, col1 = col0 + 1;
         float ksc0 = (col0 < n_groups) ? idx_k_grp_sc[col0] : 0.0f;
         float ksc1 = (col1 < n_groups) ? idx_k_grp_sc[col1] : 0.0f;
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            float f0 = fmaxf(0.0f, (float)acc[mt][0] * q_sc0[mt] * ksc0);
+            float f1 = fmaxf(0.0f, (float)acc[mt][1] * q_sc0[mt] * ksc1);
+            float f2 = fmaxf(0.0f, (float)acc[mt][2] * q_sc1[mt] * ksc0);
+            float f3 = fmaxf(0.0f, (float)acc[mt][3] * q_sc1[mt] * ksc1);
+            f0 += __shfl_xor_sync(0xFFFFFFFFu, f0, 4); f0 += __shfl_xor_sync(0xFFFFFFFFu, f0, 8);
+            f1 += __shfl_xor_sync(0xFFFFFFFFu, f1, 4); f1 += __shfl_xor_sync(0xFFFFFFFFu, f1, 8);
+            f2 += __shfl_xor_sync(0xFFFFFFFFu, f2, 4); f2 += __shfl_xor_sync(0xFFFFFFFFu, f2, 8);
+            f3 += __shfl_xor_sync(0xFFFFFFFFu, f3, 4); f3 += __shfl_xor_sync(0xFFFFFFFFu, f3, 8);
+            if ((gid & 3) == 0) {
+                int tok0 = mt * 4 + (gid >> 2), tok1 = tok0 + 2;
+                int max_g0 = (base_pos + tok0 + 1) >> 2, max_g1 = (base_pos + tok1 + 1) >> 2;
+                if (tok0 < active_B) {
+                    if (col0 < n_groups) so[(size_t)tok0 * scores_stride + col0] = (col0 < max_g0) ? f0 : -1e30f;
+                    if (col1 < n_groups) so[(size_t)tok0 * scores_stride + col1] = (col1 < max_g0) ? f1 : -1e30f;
+                }
+                if (tok1 < active_B) {
+                    if (col0 < n_groups) so[(size_t)tok1 * scores_stride + col0] = (col0 < max_g1) ? f2 : -1e30f;
+                    if (col1 < n_groups) so[(size_t)tok1 * scores_stride + col1] = (col1 < max_g1) ? f3 : -1e30f;
+                }
+            }
+        }
+    }
+}
+
+// Paged Batched QSA Indexer Scorer: Grid (n_splits, n_q8_tiles), 1 page lookup per 8-group tile!
+__global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
+    const int8_t* __restrict__ idx_q_s8,          // [B, 4, 128]
+    const float* __restrict__ idx_q_sc,           // [B, 4]
+    uint8_t* const* __restrict__ idx_page_ptrs,   // [max_idx_pages] -> 1024 groups/page
+    float* __restrict__ scores_out,               // [B, scores_stride]
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int total_B
+) {
+    int q0 = blockIdx.y * 8;
+    if (q0 >= total_B) return;
+    int active_B = min(8, total_B - q0);
+    int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm + q0;
+    int n_groups = (base_pos + active_B) >> 2;
+    if (n_groups <= 0) return;
+
+    const int8_t* iq = idx_q_s8 + (size_t)q0 * 4 * 128;
+    const float*  is = idx_q_sc + (size_t)q0 * 4;
+    float*        so = scores_out + (size_t)q0 * scores_stride;
+
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    uint32_t a_reg[2][4][4];
+    float q_sc0[2], q_sc1[2];
+    int max_r = active_B * 4;
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        int r0 = mt * 16 + gid, r1 = r0 + 8;
+        q_sc0[mt] = (r0 < max_r) ? is[r0] : 0.0f;
+        q_sc1[mt] = (r1 < max_r) ? is[r1] : 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int c0 = ks * 32 + gth * 4, c1 = c0 + 16;
+            a_reg[mt][ks][0] = (r0 < max_r) ? *reinterpret_cast<const uint32_t*>(iq + r0 * 128 + c0) : 0u;
+            a_reg[mt][ks][1] = (r1 < max_r) ? *reinterpret_cast<const uint32_t*>(iq + r1 * 128 + c0) : 0u;
+            a_reg[mt][ks][2] = (r0 < max_r) ? *reinterpret_cast<const uint32_t*>(iq + r0 * 128 + c1) : 0u;
+            a_reg[mt][ks][3] = (r1 < max_r) ? *reinterpret_cast<const uint32_t*>(iq + r1 * 128 + c1) : 0u;
+        }
+    }
+
+    int g_start = (blockIdx.x * 4 + wid) * 8;
+    int g_step  = gridDim.x * 32;
+    for (int gb = g_start; gb < n_groups; gb += g_step) {
+        const uint8_t* ipg = idx_page_ptrs[gb >> IDX_PAGE_SHIFT];
+        const int8_t*  idx_k_grp_p    = reinterpret_cast<const int8_t*>(ipg + IDX_PAGE_K_OFF);
+        const float*   idx_k_grp_sc_p = reinterpret_cast<const float*>(ipg + IDX_PAGE_SC_OFF);
+        int gloc_base = gb & IDX_PAGE_MASK;
+        int gn = gb + gid;
+        bool valid_g = (gn < n_groups);
+        int gloc = gloc_base + gid;
+
+        int acc[2][4] = {{0,0,0,0},{0,0,0,0}};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int c0 = ks * 32 + gth * 4, c1 = c0 + 16;
+            uint32_t b0 = valid_g ? *reinterpret_cast<const uint32_t*>(idx_k_grp_p + (size_t)gloc * 128 + c0) : 0u;
+            uint32_t b1 = valid_g ? *reinterpret_cast<const uint32_t*>(idx_k_grp_p + (size_t)gloc * 128 + c1) : 0u;
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                mma_m16n8k32_s8(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
+                                a_reg[mt][ks][0], a_reg[mt][ks][1], a_reg[mt][ks][2], a_reg[mt][ks][3], b0, b1);
+            }
+        }
+        int col0 = gb + 2 * gth, col1 = col0 + 1;
+        float ksc0 = (col0 < n_groups) ? idx_k_grp_sc_p[gloc_base + 2 * gth + 0] : 0.0f;
+        float ksc1 = (col1 < n_groups) ? idx_k_grp_sc_p[gloc_base + 2 * gth + 1] : 0.0f;
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             float f0 = fmaxf(0.0f, (float)acc[mt][0] * q_sc0[mt] * ksc0);

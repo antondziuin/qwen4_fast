@@ -196,6 +196,142 @@ def test_serve_opencode_message_normalization() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2b. ElasticKV (--dynamic-ctx) CLI, forwarding, and SSD disk-check tests
+# ---------------------------------------------------------------------------
+
+def test_dynamic_ctx_cli_and_forwarding(tmp_path: Path) -> None:
+    ssd_dir = tmp_path / "kv_swap"
+    args = lh.parse_args([
+        "--preset", "v2",
+        "--dynamic-ctx",
+        "--kv-vram-mb", "256",
+        "--kv-ram-mb", "4096",
+        "--kv-ssd-dir", str(ssd_dir),
+        "--kv-ssd-mb", "8192",
+        "--kv-trim-idle",
+        "--auto-grow-output",
+    ])
+    assert args.dynamic_ctx is True
+    assert args.kv_vram_mb == 256
+    assert args.kv_ram_mb == 4096
+    assert args.kv_ssd_dir == str(ssd_dir)
+    assert args.kv_ssd_mb == 8192
+    assert args.kv_trim_idle is True
+    assert args.auto_grow_output is True
+    assert args.max_seq is None
+
+    paths = lh.resolve_paths(lh.PRESETS["v2"], REPO_ROOT, str(tmp_path / "m"), None, {})
+    serve_cmd = lh.build_serve_invocation(REPO_ROOT, tmp_path / "qwen4_fast_iq.exe", paths, lh.PRESETS["v2"], args)
+    assert "--dynamic-ctx" in serve_cmd
+    assert "--auto-grow-output" in serve_cmd
+    assert "--kv-trim-idle" in serve_cmd
+    assert serve_cmd[serve_cmd.index("--kv-vram-mb") + 1] == "256"
+    assert serve_cmd[serve_cmd.index("--kv-ram-mb") + 1] == "4096"
+    assert serve_cmd[serve_cmd.index("--kv-ssd-mb") + 1] == "8192"
+    assert serve_cmd[serve_cmd.index("--kv-ssd-dir") + 1] == str(ssd_dir.resolve())
+
+    engine_cmd = serve_cmd[serve_cmd.index("--engine-cmd") + 1]
+    assert "--dynamic-ctx" in engine_cmd
+    assert "--kv-vram-mb 256" in engine_cmd
+    assert "--kv-ram-mb 4096" in engine_cmd
+    assert f'--kv-ssd-dir "{ssd_dir.resolve()}"' in engine_cmd
+    assert "--kv-ssd-mb 8192" in engine_cmd
+    assert "--kv-trim-idle" in engine_cmd
+    # When --max-seq is omitted in dynamic mode, engine_cmd leaves virtual ceiling up to engine (1M)
+    assert "--max-seq" not in engine_cmd
+
+
+def test_static_default_forwarding_unchanged(tmp_path: Path) -> None:
+    args = lh.parse_args(["--preset", "t16"])
+    assert args.dynamic_ctx is False
+    assert args.auto_grow_output is False
+    paths = lh.resolve_paths(lh.PRESETS["t16"], REPO_ROOT, str(tmp_path / "m"), None, {})
+    serve_cmd = lh.build_serve_invocation(REPO_ROOT, tmp_path / "qwen4_fast_iq.exe", paths, lh.PRESETS["t16"], args)
+    assert "--dynamic-ctx" not in serve_cmd
+    assert "--auto-grow-output" not in serve_cmd
+    engine_cmd = serve_cmd[serve_cmd.index("--engine-cmd") + 1]
+    assert "--dynamic-ctx" not in engine_cmd
+    assert "--max-seq 32768" in engine_cmd
+
+
+def test_serve_build_default_engine_cmd_dynamic_ctx(tmp_path: Path, monkeypatch) -> None:
+    fake_bin = tmp_path / ("qwen4_fast_iq.exe" if os.name == "nt" else "qwen4_fast_iq")
+    fake_bin.write_bytes(b"")
+    monkeypatch.setattr(srv, "detect_nvidia_gpu", lambda: ("RTX 5090", 32768, 12))
+    cmd, desc = srv.build_default_engine_cmd(
+        repo_root=tmp_path,
+        models_dir=tmp_path / "models",
+        track="iq3_xxs",
+        prec_flag="--fp6",
+        max_seq=None,
+        kv_mode="int8",
+        expert_profile=None,
+        dynamic_ctx=True,
+        kv_vram_mb=512,
+        kv_ram_mb=2048,
+        kv_ssd_dir=str(tmp_path / "swap"),
+        kv_ssd_mb=4096,
+        kv_trim_idle=True,
+    )
+    assert "--dynamic-ctx" in cmd
+    assert "--max-seq" not in cmd
+    assert cmd[cmd.index("--kv-vram-mb") + 1] == "512"
+    assert cmd[cmd.index("--kv-ram-mb") + 1] == "2048"
+    assert cmd[cmd.index("--kv-ssd-dir") + 1] == str(tmp_path / "swap")
+    assert cmd[cmd.index("--kv-ssd-mb") + 1] == "4096"
+    assert "--kv-trim-idle" in cmd
+    assert "dynamic_ctx=on" in desc
+
+
+def test_kv_ssd_dir_disk_space_check_and_dry_run(tmp_path: Path, monkeypatch, capsys) -> None:
+    preset = lh.PRESETS["v2"]
+    models_dir = tmp_path / "models"
+    ssd_dir = tmp_path / "kv_swap"
+    paths = lh.resolve_paths(preset, REPO_ROOT, str(models_dir), None, {})
+    existing = {
+        paths.q4iq_path: preset.packed_q4iq_bytes,
+        paths.ple_path: lh.SHARED_PLE_BYTES,
+        paths.dflash_q4iq_path: lh.DFLASH_PACKED_BYTES,
+        **{paths.tokenizer_dir / fn: 64 for fn in lh.TOKENIZER_REQUIRED},
+    }
+    _mock_existing_files(monkeypatch, existing)
+
+    # Default SSD budget (32768 MiB = 32 GiB) + 2 GiB headroom = 34 GiB required
+    items_default = lh.compute_disk_plan(preset, paths, dynamic_ctx=True, kv_ssd_dir=str(ssd_dir), kv_ssd_mb=0)
+    checks_tight = lh.check_disk_space(
+        items_default,
+        disk_usage_fn=lambda _p: DiskUsage(total=100 * lh.GIB, used=80 * lh.GIB, free=20 * lh.GIB),
+    )
+    assert len(checks_tight) == 1
+    assert checks_tight[0].needed_bytes == 32768 * lh.MIB
+    assert checks_tight[0].headroom_bytes == 2 * lh.GIB
+    assert checks_tight[0].total_required_bytes == 32768 * lh.MIB + 2 * lh.GIB
+    assert not checks_tight[0].ok
+
+    # Explicit 4096 MiB (4 GiB) + 2 GiB headroom = 6 GiB required -> passes with 20 GiB free
+    monkeypatch.setattr(lh.shutil, "disk_usage", lambda _p: DiskUsage(total=100 * lh.GIB, used=80 * lh.GIB, free=20 * lh.GIB))
+    rc = lh.main([
+        "--preset", "v2",
+        "--no-local-config",
+        "--offline",
+        "--models-dir", str(models_dir),
+        "--dynamic-ctx",
+        "--kv-vram-mb", "256",
+        "--kv-ram-mb", "4096",
+        "--kv-ssd-dir", str(ssd_dir),
+        "--kv-ssd-mb", "4096",
+        "--auto-grow-output",
+        "--dry-run",
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "ElasticKV Tier 2 SSD swap (4096 MiB)" in out
+    assert "ElasticKV     : ENABLED" in out
+    assert "auto_grow_output=on" in out
+    assert "4096 MiB + 2.00 GiB headroom" in out
+
+
+# ---------------------------------------------------------------------------
 # 3. Live HF metadata --dry-run tests for BOTH v2 and t16 presets
 # ---------------------------------------------------------------------------
 
