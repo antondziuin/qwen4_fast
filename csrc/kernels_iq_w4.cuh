@@ -1222,6 +1222,50 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
     }
 }
 
+// Phase 3B (Exp 3.3): 256-Thread SMEM-Cached T=1 MoE Down v2 (16 rows/block -> halves block count & L2 reads!)
+// Grid: (8 /*top_k*/, 128 /*2048/16*/), Block: (256)
+template<int DN_TYPE>
+__global__ void __launch_bounds__(256) k_moe_down_t1_v2(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ topk_ids,            // [8]
+    const float* __restrict__ topk_w,            // [8]
+    const block_q8_1* __restrict__ inter_q8,     // [8, 16]
+    float* __restrict__ moe_part8,               // [1, 8, 2048]
+    size_t dn_row_bytes, size_t dn_off
+) {
+    int k = blockIdx.x;
+    int local_row = threadIdx.x >> 4; // 0..15
+    int lane      = threadIdx.x & 15; // 0..15
+    int row       = blockIdx.y * 16 + local_row;
+
+    int exp_id = topk_ids[k];
+    if (exp_id < 0) {
+        if (lane == 0 && row < HIDDEN_SIZE) moe_part8[(size_t)k * HIDDEN_SIZE + row] = 0.0f;
+        return;
+    }
+
+    __shared__ block_q8_1 s_inter[16];
+    if (threadIdx.x < 16) s_inter[threadIdx.x] = inter_q8[k * 16 + threadIdx.x];
+    __syncthreads();
+
+    if (row >= HIDDEN_SIZE) return;
+    const uint8_t* dp = exp_ptrs[exp_id] + dn_off + (size_t)row * dn_row_bytes;
+    int sub8 = lane & 7;
+    int kbx  = lane >> 3;
+
+    float acc[1] = {0.0f};
+    dot256_sub8_typed<DN_TYPE, 1>(dp, kbx, sub8, s_inter, 16, acc);
+    float s = acc[0];
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+
+    if (lane == 0) {
+        moe_part8[(size_t)k * HIDDEN_SIZE + row] = s * topk_w[k];
+    }
+}
+
 // Exp 2.4: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
 // Grid: (max_exp_grid, 128 /*2048/16*/), Block: (256 -> 16 rows/block, 16 lanes/row)
 template<int DN_TYPE>

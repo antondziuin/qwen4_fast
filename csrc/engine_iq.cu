@@ -2198,9 +2198,15 @@ struct Qwen4IQEngine {
                 #undef CALL_MOE_GU_T1
                 prof_toc(StageProfiler::S_MOE_GU);
                 prof_tic();
-                #define CALL_MOE_DN_T1(GT) k_moe_down_t1<GT><<<dim3(8, 256), 128, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
-                DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_T1);
-                #undef CALL_MOE_DN_T1
+                if (moe_v2) {
+                    #define CALL_MOE_DN_T1V2(GT) k_moe_down_t1_v2<GT><<<dim3(8, 128), 256, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                    DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_T1V2);
+                    #undef CALL_MOE_DN_T1V2
+                } else {
+                    #define CALL_MOE_DN_T1(GT) k_moe_down_t1<GT><<<dim3(8, 256), 128, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                    DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_T1);
+                    #undef CALL_MOE_DN_T1
+                }
                 prof_toc(StageProfiler::S_MOE_DOWN);
             } else {
                 bool use_wl = (!exact_path);
