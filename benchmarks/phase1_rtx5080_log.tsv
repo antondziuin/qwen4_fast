@@ -9,3 +9,4 @@ exp4c_dfvocab32k	v2	6.750	9.486	0.982	16.640	0.456	0.012	3.945	0.550	0.554	96.7	
 exp5_dynk_090	v2	7.749	9.368	1.451	16.573	0.450	0.014	3.697	0.528	0.532	96.7	145.8	376.9	4.788	5/5	0.0	0.0	SKIP	Exp 5: Dynamic Top-K MoE thresh=0.90 min_k=4
 exp5_dynk_085	v2	6.728	9.293	1.417	16.568	0.443	0.015	3.611	0.528	0.531	96.7	146.0	358.3	4.524	5/5	0.0	0.0	SKIP	Exp 5: Dynamic Top-K MoE thresh=0.85 min_k=4
 exp5_dynk_080	v2	6.861	9.812	1.479	14.560	0.456	0.015	4.022	0.540	0.532	96.7	146.0	363.2	4.529	5/5	0.0	0.0	SKIP	Exp 5: Dynamic Top-K MoE thresh=0.80 min_k=4
+final_t16	t16	13.730	24.987	4.266	54.154	1.317	0.012	4.125	1.034	1.888	95.1	124.8	289.0	4.611	5/5	1298.4	75.6	0-DIFF PASS	Final Phase 1 champion verified on t16 Abliterated preset
