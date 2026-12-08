@@ -1222,6 +1222,50 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
     }
 }
 
+// Phase 3B (Exp 3.3): 256-Thread SMEM-Cached T=1 MoE Down v2 (16 rows/block -> halves block count & L2 reads!)
+// Grid: (8 /*top_k*/, 128 /*2048/16*/), Block: (256)
+template<int DN_TYPE>
+__global__ void __launch_bounds__(256) k_moe_down_t1_v2(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ topk_ids,            // [8]
+    const float* __restrict__ topk_w,            // [8]
+    const block_q8_1* __restrict__ inter_q8,     // [8, 16]
+    float* __restrict__ moe_part8,               // [1, 8, 2048]
+    size_t dn_row_bytes, size_t dn_off
+) {
+    int k = blockIdx.x;
+    int local_row = threadIdx.x >> 4; // 0..15
+    int lane      = threadIdx.x & 15; // 0..15
+    int row       = blockIdx.y * 16 + local_row;
+
+    int exp_id = topk_ids[k];
+    if (exp_id < 0) {
+        if (lane == 0 && row < HIDDEN_SIZE) moe_part8[(size_t)k * HIDDEN_SIZE + row] = 0.0f;
+        return;
+    }
+
+    __shared__ block_q8_1 s_inter[16];
+    if (threadIdx.x < 16) s_inter[threadIdx.x] = inter_q8[k * 16 + threadIdx.x];
+    __syncthreads();
+
+    if (row >= HIDDEN_SIZE) return;
+    const uint8_t* dp = exp_ptrs[exp_id] + dn_off + (size_t)row * dn_row_bytes;
+    int sub8 = lane & 7;
+    int kbx  = lane >> 3;
+
+    float acc[1] = {0.0f};
+    dot256_sub8_typed<DN_TYPE, 1>(dp, kbx, sub8, s_inter, 16, acc);
+    float s = acc[0];
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+
+    if (lane == 0) {
+        moe_part8[(size_t)k * HIDDEN_SIZE + row] = s * topk_w[k];
+    }
+}
+
 // Exp 2.4: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
 // Grid: (max_exp_grid, 128 /*2048/16*/), Block: (256 -> 16 rows/block, 16 lanes/row)
 template<int DN_TYPE>
@@ -2278,27 +2322,52 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
     cs[2 * GDN_QKV_DIM + c] = get_val(acc_len + 2);
 }
 
-// High-occupancy 64-block GDN Conv1D (128 threads/block -> 64 blocks on 82 SMs!)
+// High-occupancy GDN Conv1D (128 threads/block or 64 threads/block, optional inline qkvz_save -> 0 D2D memcpy!)
 __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     __nv_bfloat16* __restrict__ qkvz,       // [B, 12288]
     const float* __restrict__ conv_w,       // [8192, 4] F32
     float* __restrict__ conv_state,         // [3, 8192] F32
     float* __restrict__ preconv_save,       // optional [B, 8192] F32
-    int B, int commit_n
+    int B, int commit_n,
+    const TreeMeta* __restrict__ tree = nullptr,
+    __nv_bfloat16* __restrict__ qkvz_save = nullptr // optional [B, 12288] inline post-conv save (0..8191)
 ) {
-    int c = blockIdx.x * 128 + threadIdx.x;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
-    float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
+    float w0 = w4.x, w1 = w4.y, w2 = w4.z, w3 = w4.w;
     float h0 = conv_state[0 * GDN_QKV_DIM + c];
     float h1 = conv_state[1 * GDN_QKV_DIM + c];
     float h2 = conv_state[2 * GDN_QKV_DIM + c];
     float s0 = h0, s1 = h1, s2 = h2;
 
+    if (tree != nullptr && tree->is_tree && commit_n == 0 && B <= 16) {
+        float pre[16];
+        for (int b = 0; b < B; ++b) {
+            float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+            pre[b] = x;
+            if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
+            int p1 = (int)tree->parent[b];
+            int p2 = (p1 >= 0) ? (int)tree->parent[p1] : -1;
+            int p3 = (p2 >= 0) ? (int)tree->parent[p2] : -1;
+            float v2 = (p1 >= 0) ? pre[p1] : h2;
+            float v1 = (p2 >= 0) ? pre[p2] : ((p1 >= 0) ? h2 : h1);
+            float v0 = (p3 >= 0) ? pre[p3] : ((p2 >= 0) ? h2 : ((p1 >= 0) ? h1 : h0));
+            float y = fmaf(v0, w0, fmaf(v1, w1, fmaf(v2, w2, x * w3)));
+            __nv_bfloat16 y_bf = __float2bfloat16(silu_f32(y));
+            qkvz[(size_t)b * 12288 + c] = y_bf;
+            if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+        }
+        return;
+    }
+
     for (int b = 0; b < B; ++b) {
         float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
         if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
-        qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+        __nv_bfloat16 y_bf = __float2bfloat16(silu_f32(y));
+        qkvz[(size_t)b * 12288 + c] = y_bf;
+        if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
         h0 = h1; h1 = h2; h2 = x;
         if (b + 1 == commit_n) { s0 = h0; s1 = h1; s2 = h2; }
     }

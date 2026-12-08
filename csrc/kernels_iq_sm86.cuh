@@ -1710,6 +1710,16 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
     }
 }
 
+// Phase 3A: Compact Tree Metadata for zero-extra-graph adaptive tree verification (T <= 8)
+struct alignas(16) TreeMeta {
+    int8_t   parent[16];     // parent node index in [0..15], or -1 for root (node 0)
+    int8_t   depth[16];      // depth from cur_pos (0 for root, 1..7 for descendants)
+    uint16_t anc_mask[16];   // bitmask of valid tree ancestors incl. self (bit k = node k)
+    int8_t   path_node[8][8];// exact ancestor node index at depth d for node b (bit-exact SplitKV!)
+    int32_t  is_tree;        // 0 = standard linear chain (fast path), 1 = tree verify!
+    int32_t  _pad[3];
+};
+
 // ============================================================================
 // 6. Zero-Copy UVA IQ4_NL PLE N-Gram Lookup (11.52 GB pinned host RAM!)
 //    Exact Qwen4 PLE n-gram hash matching modeling_qwen4_moe.py & kernels_ops.cuh!
@@ -1722,15 +1732,18 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup(
     const int64_t* __restrict__ offsets,       // [16]
     const int64_t* __restrict__ vocab_sizes,   // [16]
     const block_iq4_nl* __restrict__ ple_tbl,  // [160003584, 4] in zero-copy UVA pinned RAM!
-    __nv_bfloat16* __restrict__ ple_emb_out    // [B, 2048]
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int b = blockIdx.x;
     int h = blockIdx.y; // 0..15 (0..7 = 2-gram, 8..15 = 3-gram)
     int d = threadIdx.x; // 0..127
 
     int64_t t0 = token_ids[b];
-    int64_t t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
-    int64_t t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+    int p1 = (tree != nullptr && tree->is_tree) ? (int)tree->parent[b] : (b - 1);
+    int p2 = (p1 >= 0) ? ((tree != nullptr && tree->is_tree) ? (int)tree->parent[p1] : (p1 - 1)) : -1;
+    int64_t t1 = (p1 >= 0) ? token_ids[p1] : prev_toks[1];
+    int64_t t2 = (p2 >= 0) ? token_ids[p2] : ((p1 >= 0) ? prev_toks[1] : prev_toks[0]);
     if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
 
     int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
@@ -2112,13 +2125,15 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     int8_t* __restrict__ idx_k_grp_cache,        // [max_groups, 128] INT8
     float* __restrict__ idx_k_grp_sc_cache,      // [max_groups] FP32
     __nv_bfloat16* __restrict__ idx_k_raw_saved, // [B, 128] (nullable)
-    const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode
+    const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = base_pos + b;
+    int rope_pos = base_pos + ((tree != nullptr && tree->is_tree) ? (int)tree->depth[b] : b);
 
     if (y < 16) {
         const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
@@ -2142,7 +2157,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
+            double ang = (double)rope_pos * inv_freq;
             float cs = (float)cos(ang), sn = (float)sin(ang);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2167,7 +2182,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
+            double ang = (double)rope_pos * inv_freq;
             float cs = (float)cos(ang), sn = (float)sin(ang);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2235,7 +2250,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
+            double ang = (double)rope_pos * inv_freq;
             float cs = (float)cos(ang), sn = (float)sin(ang);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2322,13 +2337,15 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
     uint8_t* const* __restrict__ kv_page_ptrs,   // [max_kv_pages] -> 64 tokens/page
     uint8_t* const* __restrict__ idx_page_ptrs,  // [max_idx_pages] -> 1024 groups/page
     __nv_bfloat16* __restrict__ idx_k_raw_saved, // [B, 128] (nullable)
-    const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode
+    const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     int pos = base_pos + b;
+    int rope_pos = base_pos + ((tree != nullptr && tree->is_tree) ? (int)tree->depth[b] : b);
 
     if (y < 16) {
         const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
@@ -2352,7 +2369,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
+            double ang = (double)rope_pos * inv_freq;
             float cs = (float)cos(ang), sn = (float)sin(ang);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2377,7 +2394,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
+            double ang = (double)rope_pos * inv_freq;
             float cs = (float)cos(ang), sn = (float)sin(ang);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2450,7 +2467,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos * inv_freq;
+            double ang = (double)rope_pos * inv_freq;
             float cs = (float)cos(ang), sn = (float)sin(ang);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2520,6 +2537,142 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
     }
 }
 
+// Phase 3A: Compact QSA KV + idx_k_raw_saved for winning tree branch (p1..p3 -> slots 1..n_acc-1)
+// AND recompress any completed Group-4 idx_k_grp in [base_pos, base_pos + n_acc - 1] (0-diff past 2051!).
+// Grid: (1), Block: (256)
+__global__ void __launch_bounds__(256) k_qsa_tree_compact_commit(
+    void* __restrict__ k_cache, void* __restrict__ v_cache,
+    half* __restrict__ k_scales, half* __restrict__ v_scales,
+    int8_t* __restrict__ idx_k_grp_cache, float* __restrict__ idx_k_grp_sc_cache,
+    uint8_t* const* __restrict__ kv_page_ptrs, uint8_t* const* __restrict__ idx_page_ptrs,
+    const __nv_bfloat16* __restrict__ idx_tail,
+    __nv_bfloat16* __restrict__ idx_raw_save,
+    const float* __restrict__ idx_kn_w,
+    int base_pos, int kv_mode, int n_acc, int s1, int s2, int s3
+) {
+    int d = threadIdx.x;
+    int srcs[4] = {0, s1, s2, s3};
+    const auto lay = get_kv_page_layout(kv_mode);
+
+    // 1. Compact KV slots (base_pos + srcs[k] -> base_pos + k) and idx_raw_save[srcs[k] -> k]
+    for (int k = 1; k < n_acc && k < 4; ++k) {
+        int sp = base_pos + srcs[k];
+        int dp = base_pos + k;
+        if (d < 128) idx_raw_save[(size_t)k * 128 + d] = idx_raw_save[(size_t)srcs[k] * 128 + d];
+        for (int kh = 0; kh < 2; ++kh) {
+            if (kv_page_ptrs != nullptr) {
+                const uint8_t* spg = kv_page_ptrs[sp >> KV_PAGE_SHIFT];
+                uint8_t*       dpg = kv_page_ptrs[dp >> KV_PAGE_SHIFT];
+                size_t sb = (size_t)(sp & KV_PAGE_MASK) * 2 + kh;
+                size_t db = (size_t)(dp & KV_PAGE_MASK) * 2 + kh;
+                if (kv_mode == 0) {
+                    reinterpret_cast<__nv_bfloat16*>(dpg + lay.k_off)[db * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(spg + lay.k_off)[sb * 256 + d];
+                    reinterpret_cast<__nv_bfloat16*>(dpg + lay.v_off)[db * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(spg + lay.v_off)[sb * 256 + d];
+                } else if (kv_mode == 1) {
+                    reinterpret_cast<int8_t*>(dpg + lay.k_off)[db * 256 + d] = reinterpret_cast<const int8_t*>(spg + lay.k_off)[sb * 256 + d];
+                    reinterpret_cast<int8_t*>(dpg + lay.v_off)[db * 256 + d] = reinterpret_cast<const int8_t*>(spg + lay.v_off)[sb * 256 + d];
+                    if (d < 8) {
+                        reinterpret_cast<half*>(dpg + lay.ks_off)[db * 8 + d] = reinterpret_cast<const half*>(spg + lay.ks_off)[sb * 8 + d];
+                        reinterpret_cast<half*>(dpg + lay.vs_off)[db * 8 + d] = reinterpret_cast<const half*>(spg + lay.vs_off)[sb * 8 + d];
+                    }
+                } else {
+                    if (d < 128) {
+                        reinterpret_cast<uint8_t*>(dpg + lay.k_off)[db * 128 + d] = reinterpret_cast<const uint8_t*>(spg + lay.k_off)[sb * 128 + d];
+                        reinterpret_cast<uint8_t*>(dpg + lay.v_off)[db * 128 + d] = reinterpret_cast<const uint8_t*>(spg + lay.v_off)[sb * 128 + d];
+                    }
+                    if (d < 8) {
+                        reinterpret_cast<half*>(dpg + lay.ks_off)[db * 8 + d] = reinterpret_cast<const half*>(spg + lay.ks_off)[sb * 8 + d];
+                        reinterpret_cast<half*>(dpg + lay.vs_off)[db * 8 + d] = reinterpret_cast<const half*>(spg + lay.vs_off)[sb * 8 + d];
+                    }
+                }
+            } else {
+                size_t sb = (size_t)sp * 2 + kh;
+                size_t db = (size_t)dp * 2 + kh;
+                if (kv_mode == 0) {
+                    reinterpret_cast<__nv_bfloat16*>(k_cache)[db * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(k_cache)[sb * 256 + d];
+                    reinterpret_cast<__nv_bfloat16*>(v_cache)[db * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(v_cache)[sb * 256 + d];
+                } else if (kv_mode == 1) {
+                    reinterpret_cast<int8_t*>(k_cache)[db * 256 + d] = reinterpret_cast<const int8_t*>(k_cache)[sb * 256 + d];
+                    reinterpret_cast<int8_t*>(v_cache)[db * 256 + d] = reinterpret_cast<const int8_t*>(v_cache)[sb * 256 + d];
+                    if (d < 8) {
+                        k_scales[db * 8 + d] = k_scales[sb * 8 + d];
+                        v_scales[db * 8 + d] = v_scales[sb * 8 + d];
+                    }
+                } else {
+                    if (d < 128) {
+                        reinterpret_cast<uint8_t*>(k_cache)[db * 128 + d] = reinterpret_cast<const uint8_t*>(k_cache)[sb * 128 + d];
+                        reinterpret_cast<uint8_t*>(v_cache)[db * 128 + d] = reinterpret_cast<const uint8_t*>(v_cache)[sb * 128 + d];
+                    }
+                    if (d < 8) {
+                        k_scales[db * 8 + d] = k_scales[sb * 8 + d];
+                        v_scales[db * 8 + d] = v_scales[sb * 8 + d];
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Recompress any Group-4 idx_k_grp completed in [base_pos, base_pos + n_acc - 1]
+    for (int k = 0; k < n_acc; ++k) {
+        int pos = base_pos + k;
+        if ((pos & 3) != 3) continue;
+        int g = pos >> 2;
+        int pos0 = g << 2;
+        __shared__ float sm[4];
+        __shared__ float s_buf[128];
+        float km = 0.0f;
+        if (d < 128) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int p = pos0 + j;
+                __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
+                                                  : idx_raw_save[(size_t)(p - base_pos) * 128 + d];
+                sum += __bfloat162float(kv);
+            }
+            km = __bfloat162float(__float2bfloat16(sum * 0.25f));
+        }
+        float sq = warp_reduce_sum(km * km);
+        if (d < 128 && (d & 31) == 0) sm[d >> 5] = sq;
+        __syncthreads();
+        if (d < 4) {
+            float s = sm[d];
+            s += __shfl_xor_sync(0xFu, s, 2); s += __shfl_xor_sync(0xFu, s, 1);
+            if (d == 0) sm[0] = rsqrtf(s * (1.0f / 128.0f) + RMS_NORM_EPS);
+        }
+        __syncthreads();
+        float x = (d < 128) ? __bfloat162float(__float2bfloat16(km * sm[0] * idx_kn_w[d])) : 0.0f;
+        if (d < 128) s_buf[d] = x;
+        __syncthreads();
+        if (d < ATTN_ROPE_DIM) {
+            int pair = d & 31;
+            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
+            double ang = (double)pos0 * inv_freq;
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
+        }
+        float wm = warp_reduce_max(fabsf(x));
+        if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
+        __syncthreads();
+        if (d < 128) {
+            float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+            float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
+            int q = max(-127, min(127, __float2int_rn(x / sc)));
+            if (idx_page_ptrs != nullptr) {
+                uint8_t* ipg = idx_page_ptrs[g >> IDX_PAGE_SHIFT];
+                int gloc = g & IDX_PAGE_MASK;
+                reinterpret_cast<int8_t*>(ipg + IDX_PAGE_K_OFF)[(size_t)gloc * 128 + d] = (int8_t)q;
+                if (d == 0) reinterpret_cast<float*>(ipg + IDX_PAGE_SC_OFF)[gloc] = sc;
+            } else {
+                idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
+                if (d == 0) idx_k_grp_sc_cache[g] = sc;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Update idx_tail[0..2, 128] after committing `commit_n` tokens starting at `base_pos`!
 // Grid: (1), Block: (128)
 __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
@@ -2580,7 +2733,8 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     float* __restrict__ part_O,                // [B, 16, n_splits, 256]
     float* __restrict__ part_m,                // [B, 16, n_splits]
     float* __restrict__ part_l,                // [B, 16, n_splits]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits
+    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int b    = blockIdx.x;
     int kh   = blockIdx.y; // 0 or 1
@@ -2589,8 +2743,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     int lane = threadIdx.x & 31; // 0..31 -> 8 dims: lane*8 .. lane*8+7
     int qh   = kh * 8 + wid;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    const bool is_tree = (tree != nullptr && tree->is_tree != 0 && b < 8);
 
-    int valid_len   = base_pos + b + 1;
+    int valid_len   = base_pos + (is_tree ? (int)tree->depth[b] : b) + 1;
     int tail_start  = valid_len & ~3;
     int tail_len    = valid_len - tail_start;
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
@@ -2638,6 +2793,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
             }
         }
         bool ok = (pos >= 0 && pos < valid_len);
+        if (ok && is_tree && pos >= base_pos) {
+            pos = base_pos + (int)tree->path_node[b][pos - base_pos];
+        }
         if (lane == 0) s_ok[wid] = ok ? 1 : 0;
 
         if (ok) {
@@ -2733,7 +2891,8 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_paged_iq(
     float* __restrict__ part_O,                // [B, 16, n_splits, 256]
     float* __restrict__ part_m,                // [B, 16, n_splits]
     float* __restrict__ part_l,                // [B, 16, n_splits]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits
+    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int b    = blockIdx.x;
     int kh   = blockIdx.y; // 0 or 1
@@ -2742,8 +2901,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_paged_iq(
     int lane = threadIdx.x & 31; // 0..31 -> 8 dims: lane*8 .. lane*8+7
     int qh   = kh * 8 + wid;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    const bool is_tree = (tree != nullptr && tree->is_tree != 0 && b < 8);
 
-    int valid_len   = base_pos + b + 1;
+    int valid_len   = base_pos + (is_tree ? (int)tree->depth[b] : b) + 1;
     int tail_start  = valid_len & ~3;
     int tail_len    = valid_len - tail_start;
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
@@ -2790,6 +2950,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_paged_iq(
             }
         }
         bool ok = (pos >= 0 && pos < valid_len);
+        if (ok && is_tree && pos >= base_pos) {
+            pos = base_pos + (int)tree->path_node[b][pos - base_pos];
+        }
         if (lane == 0) s_ok[wid] = ok ? 1 : 0;
 
         if (ok) {
@@ -3089,6 +3252,44 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_iq(
     cs[2 * GDN_QKV_DIM + c] = h[acc_len + 2];
 }
 
+// Phase 3A: Single-launch compaction of all 30 GDN save buffers + PLE gvn + DFlash2 taps
+// when a non-primary tree branch wins (replaces 90+ WDDM cudaMemcpyAsync launches with 1 kernel!).
+// Grid: (32, 30), Block: (256)
+__global__ void __launch_bounds__(256) k_gdn_tree_compact_all30_iq(
+    __nv_bfloat16* const* __restrict__ qkvz_saves, // [30] -> [T, 12288] (0..8191 used by recurrence)
+    float* const* __restrict__ ba_saves,           // [30] -> [T, 64]
+    float* const* __restrict__ preconv_saves,      // [30] -> [T, 8192]
+    __nv_bfloat16* __restrict__ ple_gvn,           // [T, 8192]
+    __nv_bfloat16* __restrict__ df_taps,           // [T, 10240] (nullable)
+    int n_acc, int s1, int s2, int s3
+) {
+    int c  = blockIdx.x * 256 + threadIdx.x;
+    int gi = blockIdx.y;
+    if (c >= GDN_QKV_DIM) return;
+    int srcs[3] = {s1, s2, s3};
+    __nv_bfloat16* qs = qkvz_saves[gi];
+    float* bs = ba_saves[gi];
+    float* ps = preconv_saves[gi];
+    for (int k = 1; k < n_acc; ++k) {
+        int s = srcs[k - 1];
+        qs[(size_t)k * 12288 + c] = qs[(size_t)s * 12288 + c];
+        ps[(size_t)k * GDN_QKV_DIM + c] = ps[(size_t)s * GDN_QKV_DIM + c];
+        if (c < 64) bs[(size_t)k * 64 + c] = bs[(size_t)s * 64 + c];
+    }
+    if (gi == 0) {
+        for (int k = 1; k < n_acc; ++k) {
+            int s = srcs[k - 1];
+            ple_gvn[(size_t)k * HC_DIM + c] = ple_gvn[(size_t)s * HC_DIM + c];
+            if (df_taps != nullptr) {
+                df_taps[(size_t)k * 10240 + c] = df_taps[(size_t)s * 10240 + c];
+                if (c < 2048) {
+                    df_taps[(size_t)k * 10240 + 8192 + c] = df_taps[(size_t)s * 10240 + 8192 + c];
+                }
+            }
+        }
+    }
+}
+
 // High-Occupancy Transposed GDN Recurrent v2 (Grid (32, 16), Block (128), S[8] regs/thread, 0 spills!)
 // Supports exact state_backup + commit_n for 0-diff DFlash2 rollback!
 __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
@@ -3100,7 +3301,8 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
     float* __restrict__ state_backup,        // optional snapshot of state_in (nullable)
     __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during rollback replay!)
-    int B
+    int B,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -3113,7 +3315,7 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
 
     const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
     const float4* s_in_p = reinterpret_cast<const float4*>(state_in + s_off);
-    float S[8];
+    float S[8], S0[8];
     {
         float4 f0 = s_in_p[0], f1 = s_in_p[1];
         S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
@@ -3128,11 +3330,16 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     const float nA  = ssm_a[vh];
     const float dtb = dt_bias[vh];
     constexpr float Q_SCALE = 0.08838834764831845f;
+    const bool is_tree = (tree != nullptr && tree->is_tree != 0);
 
     __shared__ float s_q[128], s_k[128], s_v[8], smem_q[4], smem_k[4];
 
     for (int b = 0; b < B; ++b) {
         if (b > 0) __syncthreads();
+        if (is_tree && b > 1 && tree->parent[b] == 0) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) S[j] = S0[j];
+        }
         const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
         float qv = __bfloat162float(row[kh * 128 + tid]);
         float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
@@ -3188,6 +3395,144 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
 
         if (k_lane == 0 && out_bf16 != nullptr) {
             out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+        if (is_tree && b == 0) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) S0[j] = S[j];
+        }
+    }
+
+    if (state_out != nullptr) {
+        float4* s_out_p = reinterpret_cast<float4*>(state_out + s_off);
+        s_out_p[0] = make_float4(S[0], S[1], S[2], S[3]);
+        s_out_p[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+}
+
+// Phase 3B (Exp 3.2): 256-Thread Double-Buffered 1-Barrier GDN Recurrence v2
+// Grid: (32, 8) = 256 blocks (3.05 waves on 84 SMs), Block: (256 -> 16 rows/block, S[8] regs/thread)
+// Halves redundant q/k/beta/decay loads & math (16x->8x), loads q & k in parallel across 8 warps,
+// double-buffers SMEM for 1 barrier/token, and templates MAYBE_TREE to avoid S0[8] register bloat!
+template<bool MAYBE_TREE>
+__global__ void __launch_bounds__(256) k_gdn_recurrence_v2_iq(
+    const __nv_bfloat16* __restrict__ qkvz,  // [B, 12288] (0..8191 post-conv QKV)
+    const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
+    const float* __restrict__ ssm_a,         // [32] F32 (-exp(A_log))
+    const float* __restrict__ dt_bias,       // [32] F32
+    const float* __restrict__ state_in,      // [32, V=128, K=128] F32
+    float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
+    __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during commit replay!)
+    int B,
+    const TreeMeta* __restrict__ tree = nullptr
+) {
+    const int vh      = blockIdx.x;
+    const int vtile   = blockIdx.y; // 0..7
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;   // 0..15
+    const int k_lane  = tid & 15;   // 0..15 -> 8 k-elems each
+    const int v_idx   = vtile * 16 + v_local;
+    const int k0      = k_lane * 8;
+
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+    const float4* s_in_p = reinterpret_cast<const float4*>(state_in + s_off);
+    float S[8];
+    {
+        float4 f0 = s_in_p[0], f1 = s_in_p[1];
+        S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
+        S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    }
+    float S0[MAYBE_TREE ? 8 : 1];
+    (void)S0;
+
+    const float nA  = ssm_a[vh];
+    const float dtb = dt_bias[vh];
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    const bool is_tree = MAYBE_TREE && (tree != nullptr && tree->is_tree != 0);
+    (void)is_tree;
+
+    __shared__ float s_q[2][128], s_k[2][128], s_v[2][16], smem_q[2][4], smem_k[2][4];
+    __shared__ float s_bd[2][2]; // [buf][0]=beta_t, [buf][1]=decay_t
+
+    for (int b = 0; b < B; ++b) {
+        const int buf = b & 1;
+        if constexpr (MAYBE_TREE) {
+            if (is_tree && b > 1 && tree->parent[b] == 0) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) S[j] = S0[j];
+            }
+        }
+        const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
+        if (tid < 128) {
+            float qv = __bfloat162float(row[kh * 128 + tid]);
+            s_q[buf][tid] = qv;
+            float qsq = warp_reduce_sum(qv * qv);
+            if ((tid & 31) == 0) smem_q[buf][tid >> 5] = qsq;
+            if (tid < 16) {
+                s_v[buf][tid] = __bfloat162float(row[4096 + vh * 128 + vtile * 16 + tid]);
+            }
+            if (tid == 0) {
+                float beta_t = sigmoid_f32(ba_raw[(size_t)b * 64 + vh]);
+                float a_in   = ba_raw[(size_t)b * 64 + 32 + vh] + dtb;
+                float sp     = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
+                s_bd[buf][0] = beta_t;
+                s_bd[buf][1] = __expf(nA * sp);
+            }
+        } else {
+            int d = tid - 128;
+            float kv = __bfloat162float(row[2048 + kh * 128 + d]);
+            s_k[buf][d] = kv;
+            float ksq = warp_reduce_sum(kv * kv);
+            if ((d & 31) == 0) smem_k[buf][d >> 5] = ksq;
+        }
+        __syncthreads();
+
+        float q_inv = rsqrtf((smem_q[buf][0] + smem_q[buf][1]) + (smem_q[buf][2] + smem_q[buf][3]) + 1e-6f) * Q_SCALE;
+        float k_inv = rsqrtf((smem_k[buf][0] + smem_k[buf][1]) + (smem_k[buf][2] + smem_k[buf][3]) + 1e-6f);
+        float beta_t  = s_bd[buf][0];
+        float decay_t = s_bd[buf][1];
+
+        float kt[8], qt[8];
+        float4 kf0 = reinterpret_cast<const float4*>(s_k[buf] + k0)[0];
+        float4 kf1 = reinterpret_cast<const float4*>(s_k[buf] + k0)[1];
+        float4 qf0 = reinterpret_cast<const float4*>(s_q[buf] + k0)[0];
+        float4 qf1 = reinterpret_cast<const float4*>(s_q[buf] + k0)[1];
+        kt[0]=kf0.x*k_inv; kt[1]=kf0.y*k_inv; kt[2]=kf0.z*k_inv; kt[3]=kf0.w*k_inv;
+        kt[4]=kf1.x*k_inv; kt[5]=kf1.y*k_inv; kt[6]=kf1.z*k_inv; kt[7]=kf1.w*k_inv;
+        qt[0]=qf0.x*q_inv; qt[1]=qf0.y*q_inv; qt[2]=qf0.z*q_inv; qt[3]=qf0.w*q_inv;
+        qt[4]=qf1.x*q_inv; qt[5]=qf1.y*q_inv; qt[6]=qf1.z*q_inv; qt[7]=qf1.w*q_inv;
+
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] *= decay_t;
+            kv_mem = fmaf(S[j], kt[j], kv_mem);
+        }
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+
+        float delta_v = (s_v[buf][v_local] - kv_mem) * beta_t;
+        float out_v = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] = fmaf(kt[j], delta_v, S[j]);
+            out_v = fmaf(S[j], qt[j], out_v);
+        }
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+
+        if (k_lane == 0 && out_bf16 != nullptr) {
+            out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+        if constexpr (MAYBE_TREE) {
+            if (is_tree && b == 0) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) S0[j] = S[j];
+            }
         }
     }
 
@@ -3326,7 +3671,8 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     const __nv_bfloat16* __restrict__ gv_normed,    // [B, 8192]
     const __nv_bfloat16* __restrict__ conv_w,       // [8192, 4] BF16
     __nv_bfloat16* __restrict__ conv_state,         // [9, 8192] BF16
-    int B, int commit_n
+    int B, int commit_n,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= HC_DIM) return;
@@ -3339,6 +3685,35 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     float ring[9];
     #pragma unroll
     for (int i = 0; i < 9; ++i) ring[i] = __bfloat162float(conv_state[(size_t)i * HC_DIM + c]);
+
+    if (tree != nullptr && tree->is_tree && commit_n == 0 && B <= 16) {
+        float x_buf[16];
+        for (int b = 0; b < B; ++b) {
+            float x = __bfloat162float(gv_normed[(size_t)b * HC_DIM + c]);
+            x_buf[b] = x;
+            if (hyper_io != nullptr) {
+                auto get_anc = [&](int cur, int steps) -> float {
+                    int node = cur;
+                    int rem = steps;
+                    while (rem > 0 && node >= 0) {
+                        node = (int)tree->parent[node];
+                        rem--;
+                    }
+                    if (node >= 0) return x_buf[node];
+                    // rem steps before root -> index (8 - rem) in ring[0..8] (ring[8] = t-1, ring[0] = t-9)
+                    return ring[8 - rem];
+                };
+                float t9 = get_anc(b, 9);
+                float t6 = get_anc(b, 6);
+                float t3 = get_anc(b, 3);
+                float acc = fmaf(w0, t9, fmaf(w1, t6, fmaf(w2, t3, w3 * x)));
+                float gv = __bfloat162float(gated_val[(size_t)b * HC_DIM + c]);
+                float h  = __bfloat162float(hyper_io[(size_t)b * HC_DIM + c]);
+                hyper_io[(size_t)b * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
+            }
+        }
+        return;
+    }
 
     // Save state at commit_n if commit_n > 0 && commit_n < B
     float saved[9];
@@ -4226,6 +4601,139 @@ __global__ void __launch_bounds__(512) k_df_selector_greedy_iq(
             out_block[1 + s] = s_cur;
         }
         __syncthreads();
+    }
+}
+
+// Phase 3A: Adaptive T=8 Tree Selector (linear vs 2-branch 1+4+3 vs 3-branch 1+3+2+2 on-GPU!)
+// Grid: (1), Block: (512)
+__global__ void __launch_bounds__(512) k_df_selector_tree_iq(
+    const int64_t* __restrict__ anchor_tok_ptr, // [1]
+    const int64_t* __restrict__ cand_ids,       // [7, 16]
+    const float* __restrict__ unary_logits,     // [7, 16]
+    const __nv_bfloat16* __restrict__ h_proj,   // [7, 256]
+    const __nv_bfloat16* __restrict__ pred_cb,  // [248320, 256] (UVA)
+    const __nv_bfloat16* __restrict__ succ_cb,  // [248320, 256] (UVA)
+    int64_t* __restrict__ out_block,            // [8]
+    TreeMeta* __restrict__ tree_out,            // [1]
+    const int* __restrict__ allow_tree_ptr,     // [1] (0 = force linear, 1 = allow adaptive tree)
+    float thresh2, float thresh3
+) {
+    int tid = threadIdx.x, c = tid >> 5, lane = tid & 31;
+    __shared__ int64_t s_cur;
+    __shared__ int64_t s_id2, s_id3;
+    __shared__ int     s_mode; // 0 = linear, 2 = 2-branch (1+4+3), 3 = 3-branch (1+3+2+2)
+    __shared__ float   s_sc[16];
+    alignas(16) __shared__ float s_ph[256];
+
+    auto score_step = [&](int s) {
+        int64_t pid = s_cur;
+        if (tid < 256) {
+            s_ph[tid] = __bfloat162float(pred_cb[(size_t)pid * 256 + tid])
+                      * __bfloat162float(h_proj[(size_t)s * 256 + tid]);
+        }
+        __syncthreads();
+        int64_t cid = cand_ids[s * 16 + c];
+        uint4 kv = reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane];
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        float4 ph0 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 0];
+        float4 ph1 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 1];
+        float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+        float2 k2 = __bfloat1622float2(kp[2]), k3 = __bfloat1622float2(kp[3]);
+        float dot = fmaf(ph0.x, k0.x, fmaf(ph0.y, k0.y, fmaf(ph0.z, k1.x, fmaf(ph0.w, k1.y,
+                    fmaf(ph1.x, k2.x, fmaf(ph1.y, k2.y, fmaf(ph1.z, k3.x, ph1.w * k3.y)))))));
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) s_sc[c] = unary_logits[s * 16 + c] + dot;
+        __syncthreads();
+    };
+
+    if (tid == 0) { s_cur = anchor_tok_ptr[0]; out_block[0] = s_cur; }
+    __syncthreads();
+
+    // Step s = 0: pick top-3 and decide linear vs 2-branch vs 3-branch
+    score_step(0);
+    if (tid == 0) {
+        int b1 = 0, b2 = 1, b3 = 2;
+        if (s_sc[b2] > s_sc[b1]) { int t = b1; b1 = b2; b2 = t; }
+        if (s_sc[b3] > s_sc[b2]) { int t = b2; b2 = b3; b3 = t; }
+        if (s_sc[b2] > s_sc[b1]) { int t = b1; b1 = b2; b2 = t; }
+        for (int k = 3; k < 16; ++k) {
+            float v = s_sc[k];
+            if (v > s_sc[b1])      { b3 = b2; b2 = b1; b1 = k; }
+            else if (v > s_sc[b2]) { b3 = b2; b2 = k; }
+            else if (v > s_sc[b3]) { b3 = k; }
+        }
+        float m0 = s_sc[b1] - s_sc[b2];
+        bool allow = (allow_tree_ptr != nullptr && allow_tree_ptr[0] != 0 && thresh2 > 0.0f);
+        int mode = 0;
+        if (allow && m0 < thresh2) mode = (thresh3 > 0.0f && m0 < thresh3) ? 3 : 2;
+        s_mode = mode;
+        s_cur  = cand_ids[b1];
+        s_id2  = cand_ids[b2];
+        s_id3  = cand_ids[b3];
+        out_block[1] = s_cur;
+        if (mode == 0) {
+            tree_out->is_tree = 0;
+            for (int i = 0; i < 8; ++i) {
+                tree_out->parent[i] = (int8_t)(i - 1);
+                tree_out->depth[i]  = (int8_t)i;
+                tree_out->anc_mask[i] = (uint16_t)((1u << (i + 1)) - 1u);
+            }
+        } else if (mode == 2) {
+            // 1 + 4 + 3: A = {0,1,2,3,4}, B = {0,5,6,7}
+            out_block[5] = s_id2;
+            const int8_t   p2[8] = {-1, 0, 1, 2, 3, 0, 5, 6};
+            const int8_t   d2[8] = { 0, 1, 2, 3, 4, 1, 2, 3};
+            const uint16_t m2[8] = {0x01, 0x03, 0x07, 0x0F, 0x1F, 0x21, 0x61, 0xE1};
+            tree_out->is_tree = 1;
+            for (int i = 0; i < 8; ++i) { tree_out->parent[i] = p2[i]; tree_out->depth[i] = d2[i]; tree_out->anc_mask[i] = m2[i]; }
+            for (int i = 0; i < 8; ++i) {
+                int cur = i;
+                for (int dd = d2[i]; dd >= 0; --dd) { tree_out->path_node[i][dd] = (int8_t)cur; cur = p2[cur]; }
+            }
+        } else {
+            // 1 + 3 + 2 + 2: A = {0,1,2,3}, B = {0,4,5}, C = {0,6,7}
+            out_block[4] = s_id2;
+            out_block[6] = s_id3;
+            const int8_t   p3[8] = {-1, 0, 1, 2, 0, 4, 0, 6};
+            const int8_t   d3[8] = { 0, 1, 2, 3, 1, 2, 1, 2};
+            const uint16_t m3[8] = {0x01, 0x03, 0x07, 0x0F, 0x11, 0x31, 0x41, 0xC1};
+            tree_out->is_tree = 1;
+            for (int i = 0; i < 8; ++i) { tree_out->parent[i] = p3[i]; tree_out->depth[i] = d3[i]; tree_out->anc_mask[i] = m3[i]; }
+            for (int i = 0; i < 8; ++i) {
+                int cur = i;
+                for (int dd = d3[i]; dd >= 0; --dd) { tree_out->path_node[i][dd] = (int8_t)cur; cur = p3[cur]; }
+            }
+        }
+    }
+    __syncthreads();
+
+    auto pick_best = [&](int s, int dst_slot) {
+        score_step(s);
+        if (tid == 0) {
+            int best_c = 0; float best_sc = s_sc[0];
+            #pragma unroll
+            for (int k = 1; k < 16; ++k) if (s_sc[k] > best_sc) { best_sc = s_sc[k]; best_c = k; }
+            s_cur = cand_ids[s * 16 + best_c];
+            out_block[dst_slot] = s_cur;
+        }
+        __syncthreads();
+    };
+
+    if (s_mode == 0) {
+        for (int s = 1; s < 7; ++s) pick_best(s, 1 + s);
+    } else if (s_mode == 2) {
+        pick_best(1, 2); pick_best(2, 3); pick_best(3, 4);
+        if (tid == 0) s_cur = s_id2;
+        __syncthreads();
+        pick_best(1, 6); pick_best(2, 7);
+    } else {
+        pick_best(1, 2); pick_best(2, 3);
+        if (tid == 0) s_cur = s_id2;
+        __syncthreads();
+        pick_best(1, 5);
+        if (tid == 0) s_cur = s_id3;
+        __syncthreads();
+        pick_best(1, 7);
     }
 }
 
