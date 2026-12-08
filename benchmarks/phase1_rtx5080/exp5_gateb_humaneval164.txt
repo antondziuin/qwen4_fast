@@ -1,3 +1,0 @@
-=== HumanEval-164 Summary (max_new=512, greedy) ===
-  TOP8_EXACT  : pass@1=151/164 (92.07%) | exact_vs_ref=164/164 | avg_tps= 564.8 | avg_accept=7.096 | wall=61.6s
-  DYNK_090    : pass@1=149/164 (90.85%) | exact_vs_ref=84/164  | avg_tps= 562.5 | avg_accept=7.010 | wall=62.7s
