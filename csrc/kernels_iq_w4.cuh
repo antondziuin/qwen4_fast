@@ -558,6 +558,100 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     }
 }
 
+// Exp 2.3: Fused HC Up ([8192, 256] s8tc_packed) + 4-Stream Mix Finalize + inline Q8_1 [B, 64]
+// Eliminates d_hc_up[B, 8192] global R/W and 80 launches of k_hc_mix_finalize_q8!
+// Grid: (64 /*2048/32*/, ceil(B / (BT*8))), Block: (256 = 8 warps = 4 streams x 2 tiles of 16 dims)
+template<int GTYPE, int BT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
+    const uint8_t* __restrict__ W_tiles,      // [512, 8] tiles of GTYPE
+    const block_q8_1* __restrict__ X_q8,      // [B, 8] (K=256)
+    const __nv_bfloat16* __restrict__ normed, // [B, 8192]
+    __nv_bfloat16* __restrict__ mixed_out,    // [B, 2048]
+    block_q8_1* __restrict__ mixed_q8,        // [B, 64] (optional)
+    int active_B
+) {
+    int blk32 = blockIdx.x; // 0..63 -> 32 contiguous dims [blk32*32 .. blk32*32+31]
+    int b_off = blockIdx.y * (BT * 8);
+    if (b_off >= active_B) return;
+    int loc_B = min(BT * 8, active_B - b_off);
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int s = wid >> 1;   // stream 0..3
+    int sub = wid & 1;  // 0: dims 0..15, 1: dims 16..31
+    int d_base = blk32 * 32;
+    int tile_idx = s * 128 + blk32 * 2 + sub;
+
+    __shared__ block_q8_1 s_x[BT * 8][8];
+    int total_x = loc_B * 8;
+    for (int i = threadIdx.x; i < total_x; i += 256) {
+        int lt = i >> 3, kb = i & 7;
+        s_x[lt][kb] = X_q8[(size_t)(b_off + lt) * 8 + kb];
+    }
+    __syncthreads();
+
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * 8 * TB;
+
+    float acc[BT][4];
+    #pragma unroll
+    for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, &s_x[0][0], 8, blk, loc_B, lane, gid, gth, acc);
+    }
+
+    // Store BF16 up outputs in SMEM (2.1 KB, half SMEM!) so warp `wid` reads `normed` with
+    // 100% coalesced 64B warp transactions and executes exact s=0..3 fmaf matching k_hc_mix_finalize_q8!
+    __shared__ __nv_bfloat16 s_up[4][8][33];
+    int d0 = sub * 16 + gid;
+    int d1 = d0 + 8;
+    int lt_t0 = 2 * gth + 0;
+    int lt_t1 = 2 * gth + 1;
+
+    #pragma unroll
+    for (int bt = 0; bt < BT; ++bt) {
+        int bt_b = bt * 8;
+        if (bt_b + lt_t0 < loc_B) {
+            s_up[s][lt_t0][d0] = __float2bfloat16(acc[bt][0]);
+            s_up[s][lt_t0][d1] = __float2bfloat16(acc[bt][2]);
+        }
+        if (bt_b + lt_t1 < loc_B) {
+            s_up[s][lt_t1][d0] = __float2bfloat16(acc[bt][1]);
+            s_up[s][lt_t1][d1] = __float2bfloat16(acc[bt][3]);
+        }
+        __syncthreads();
+
+        if (bt_b + wid < loc_B) {
+            int gt = b_off + bt_b + wid;
+            const __nv_bfloat16* nb = normed + (size_t)gt * HC_DIM + (size_t)d_base + lane;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                float u = __bfloat162float(s_up[st][wid][lane]);
+                float n = __bfloat162float(nb[(size_t)st * HIDDEN_SIZE]);
+                sum = fmaf(sigmoid_f32(u), n, sum);
+            }
+            __nv_bfloat16 y_bf = __float2bfloat16(sum * 0.25f);
+            mixed_out[(size_t)gt * HIDDEN_SIZE + d_base + lane] = y_bf;
+            if (mixed_q8 != nullptr) {
+                float yf = __bfloat162float(y_bf);
+                float amax = warp_reduce_max(fabsf(yf));
+                float d = amax * (1.0f / 127.0f);
+                float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = max(-127, min(127, __float2int_rn(yf * inv_d)));
+                int sum_q = q;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+                block_q8_1* dst = mixed_q8 + (size_t)gt * 64 + blk32;
+                dst->qs[lane] = (int8_t)q;
+                if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+            }
+        }
+        if (bt + 1 < BT) __syncthreads();
+    }
+}
+
 // 4-warp split-K per 16-row tile (best for N=512..12288, K>=512 — guaranteed 0-diff across B=1..128!)
 template<int GTYPE, int BT, bool OUT_F32 = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4(

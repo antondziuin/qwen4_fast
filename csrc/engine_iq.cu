@@ -310,6 +310,7 @@ struct Qwen4IQEngine {
     bool ple_async = true;
     int   hc_q4_mode          = 3;    // 0=off, 1=down_inj, 2=up, 3=all (Exp 2.2)
     bool  router_bf16_compact = true; // convert F32 moe.router -> BF16 (Exp 2.2)
+    bool  hc_up_fuse          = true; // fuse HC Up + Mix Finalize + Q8_1 (Exp 2.3)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -1776,6 +1777,24 @@ struct Qwen4IQEngine {
             }
         };
 
+        auto run_hc_up_mix = [&](const GMat& W, block_q8_1* out_q8) {
+            if (hc_up_fuse && exact_path && W.is_s8tc && W.N == HC_DIM && W.K == 256) {
+                auto launch_fuse = [&](auto bt_tag) {
+                    constexpr int BT = decltype(bt_tag)::value;
+                    int gy = (B + BT * 8 - 1) / (BT * 8);
+                    #define CALL_HC_FUSE(GT) k_hc_up_mix_q8_fused<GT, BT><<<dim3(64, gy), 256, 0, stream>>>(W.ptr, d_q8_256, d_normed, d_mixed, out_q8, B)
+                    DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_FUSE);
+                    #undef CALL_HC_FUSE
+                };
+                if      (B <= 8)  launch_fuse(std::integral_constant<int, 1>{});
+                else if (B <= 16) launch_fuse(std::integral_constant<int, 2>{});
+                else              launch_fuse(std::integral_constant<int, 4>{});
+            } else {
+                matmul_iq(W, d_hc_down, need_dense_q8 ? d_q8_256 : nullptr, d_hc_up, B, false, false, exact_path);
+                k_hc_mix_finalize_q8<<<B, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, out_q8);
+            }
+        };
+
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = layers[l];
 
@@ -1808,8 +1827,7 @@ struct Qwen4IQEngine {
             // Attention Hyper-Connection Input Mix
             prof_tic();
             run_hc_down_inj(lw.ahc_down_inj);
-            matmul_iq(lw.ahc_up, d_hc_down, need_dense_q8 ? d_q8_256 : nullptr, d_hc_up, B, false, false, exact_path);
-            k_hc_mix_finalize_q8<<<B, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, need_dense_q8 ? d_q8_2048 : nullptr);
+            run_hc_up_mix(lw.ahc_up, need_dense_q8 ? d_q8_2048 : nullptr);
             prof_toc(StageProfiler::S_HC);
 
             // Capture DFlash2 target taps at layers {20, 24, 28, 32, 36}!
@@ -2052,8 +2070,7 @@ struct Qwen4IQEngine {
 
             // FFN Hyper-Connection Input Mix (always emit d_q8_2048 for MoE_GU!)
             run_hc_down_inj(lw.mhc_down_inj);
-            matmul_iq(lw.mhc_up, d_hc_down, need_dense_q8 ? d_q8_256 : nullptr, d_hc_up, B, false, false, exact_path);
-            k_hc_mix_finalize_q8<<<B, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, d_q8_2048);
+            run_hc_up_mix(lw.mhc_up, d_q8_2048);
             prof_toc(StageProfiler::S_HC);
 
             // Shared Expert (Q8_0) + Shared Gate (F32, 8-warp vectorized dot!)
@@ -2911,6 +2928,7 @@ int main(int argc, char** argv) {
     bool ple_async = true;
     int   hc_q4_mode          = 3;    // 0=off, 1=down_inj, 2=up, 3=all (Exp 2.2)
     bool  router_bf16_compact = true; // convert F32 moe.router -> BF16 (Exp 2.2)
+    bool  hc_up_fuse          = true; // fuse HC Up + Mix Finalize + Q8_1 (Exp 2.3)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -2952,6 +2970,7 @@ int main(int argc, char** argv) {
             else                                  hc_q4_mode = 3;
         }
         else if (a == "--no-router-bf16")  router_bf16_compact = false;
+        else if (a == "--no-hc-fuse")      hc_up_fuse = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -2990,6 +3009,7 @@ int main(int argc, char** argv) {
     eng.ple_async      = ple_async;
     eng.hc_q4_mode     = hc_q4_mode;
     eng.router_bf16_compact = router_bf16_compact;
+    eng.hc_up_fuse     = hc_up_fuse;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
