@@ -7,6 +7,12 @@
 qwen4_fast
 qwen4_fast_iq
 qwen4_fast_metal
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
 csrc/metal/shaders_embedded.hpp
 *.o
 *.so
@@ -15,6 +21,8 @@ __pycache__/
 .env
 *api_key*
 *secret*
+local_config.json
+.pytest_cache/
 reference/
 models/
 models_hf/
