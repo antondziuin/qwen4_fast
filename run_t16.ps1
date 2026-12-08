@@ -22,7 +22,7 @@ param(
     [int]$MaxTokens = 16384,
     [string]$ModelId = "qwen4-fast-t16",
     [switch]$DynamicCtx = $true,
-    [int]$KvVramMb = 128,
+    [int]$KvVramMb = 512,
     [int]$KvRamMb = -1,
     [string]$KvSsdDir = "",
     [int]$KvSsdMb = 0,
