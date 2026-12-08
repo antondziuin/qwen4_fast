@@ -308,9 +308,12 @@ struct Qwen4IQEngine {
     cudaEvent_t ev_aux_fork = nullptr, ev_aux_join = nullptr;
     cublasHandle_t cublas_h = nullptr;
     bool ple_async = true;
+    int   hc_q4_mode          = 3;    // 0=off, 1=down_inj, 2=up, 3=all (Exp 2.2)
+    bool  router_bf16_compact = true; // convert F32 moe.router -> BF16 (Exp 2.2)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
+    uint8_t* d_scratch_arena = nullptr; // Shared arena for mutually-exclusive PLE/HC_up/GDN/QSA/MoE scratch!
     int max_seq = 65536;
     int max_groups = 16384;
     int scores_cap_groups = 16384;
@@ -561,8 +564,8 @@ struct Qwen4IQEngine {
     ) {
         bool use_exact = exact_verify || (B <= 64);
         if (W.gtype == GGML_TYPE_BF16 && use_exact) {
-            if (W.N <= 128 && (W.K & 7) == 0) {
-                // High-occupancy 1-row/block BF16 MMV for small-N (gdn.ba [64, 2048] -> 64 blocks = 78% SM!)
+            if (W.N <= 256 && (W.K & 7) == 0) {
+                // High-occupancy 1-row/block BF16 MMV for small-N (gdn.ba [64, 2048], moe.router [256, 2048]!)
                 if (B == 1) {
                     if (out_f32) k_bf16_mmv_1row_256<1, true> <<<dim3(W.N, 1), 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
                     else         k_bf16_mmv_1row_256<1, false><<<dim3(W.N, 1), 256, 0, stream>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
@@ -802,6 +805,22 @@ struct Qwen4IQEngine {
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
         size_t dense_slab_bytes = 0, s8tc_slab_bytes = 0, max_pack_raw = 0;
         std::vector<std::string> dense_names, pack_names;
+        auto is_hc_down = [](const std::string& n) {
+            return n.find(".ahc.down_inj") != std::string::npos || n.find(".mhc.down_inj") != std::string::npos;
+        };
+        auto is_hc_up = [](const std::string& n) {
+            return n.find(".ahc.up") != std::string::npos || n.find(".mhc.up") != std::string::npos;
+        };
+        auto should_hc_q4 = [&](const std::string& n, uint32_t gt) {
+            if (gt == GGML_TYPE_Q4_0) return false;
+            if (hc_q4_mode == 3) return is_hc_down(n) || is_hc_up(n);
+            if (hc_q4_mode == 1) return is_hc_down(n);
+            if (hc_q4_mode == 2) return is_hc_up(n);
+            return false;
+        };
+        auto should_router_bf16 = [&](const std::string& n, uint32_t gt) {
+            return router_bf16_compact && gt == GGML_TYPE_F32 && n.find(".moe.router") != std::string::npos;
+        };
         for (const auto& kv : mf.map) {
             const std::string& name = kv.first;
             if (name.find(".moe.blobs") != std::string::npos) continue;
@@ -812,13 +831,19 @@ struct Qwen4IQEngine {
                          && e.ndim == 2 && (e.shape[1] % 32 == 0) && e.shape[0] >= 16;
             if (can_pack) {
                 pack_names.push_back(name);
-                size_t tb = s8tc_tile_bytes_rt(e.ggml_type);
+                uint32_t dst_gt = should_hc_q4(name, e.ggml_type) ? GGML_TYPE_Q4_0 : e.ggml_type;
+                size_t tb = s8tc_tile_bytes_rt(dst_gt);
                 size_t pb = (size_t)((e.shape[0] + 15) >> 4) * (size_t)(e.shape[1] >> 5) * tb;
                 s8tc_slab_bytes += align256(pb);
                 if (e.nbytes > max_pack_raw) max_pack_raw = e.nbytes;
             } else {
                 dense_names.push_back(name);
-                dense_slab_bytes += align256(e.nbytes);
+                if (should_router_bf16(name, e.ggml_type)) {
+                    dense_slab_bytes += align256(e.nbytes / 2);
+                    if (e.nbytes > max_pack_raw) max_pack_raw = e.nbytes;
+                } else {
+                    dense_slab_bytes += align256(e.nbytes);
+                }
             }
         }
         std::sort(dense_names.begin(), dense_names.end());
@@ -829,21 +854,40 @@ struct Qwen4IQEngine {
         if (s8tc_slab_bytes > 0) CUDA_CHECK(cudaMalloc(&d_dense_s8tc, s8tc_slab_bytes));
         std::unordered_map<std::string, uint8_t*> dev_ptrs;
         std::unordered_map<std::string, bool> is_packed;
+        std::unordered_map<std::string, uint32_t> dev_gtype;
+        std::unordered_map<std::string, size_t> dev_nbytes;
         {
             std::vector<uint8_t> hbuf;
+            uint8_t* d_tmp = nullptr;
+            if (max_pack_raw > 0) CUDA_CHECK(cudaMalloc(&d_tmp, max_pack_raw));
             size_t cur = 0;
             for (const auto& name : dense_names) {
                 const auto& e = mf.entry(name);
                 if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
                 mf.read_tensor_host(name, hbuf.data());
-                CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
-                dev_ptrs[name] = d_dense_slab + cur;
-                is_packed[name] = false;
-                cur += align256(e.nbytes);
+                if (should_router_bf16(name, e.ggml_type)) {
+                    size_t n_elems = e.nbytes / sizeof(float);
+                    size_t bf_bytes = n_elems * sizeof(__nv_bfloat16);
+                    CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
+                    k_f32_to_bf16<<<(n_elems + 1023) / 1024, 256, 0, stream>>>(
+                        reinterpret_cast<const float*>(d_tmp),
+                        reinterpret_cast<__nv_bfloat16*>(d_dense_slab + cur), n_elems);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    dev_ptrs[name] = d_dense_slab + cur;
+                    is_packed[name] = false;
+                    dev_gtype[name] = GGML_TYPE_BF16;
+                    dev_nbytes[name] = bf_bytes;
+                    cur += align256(bf_bytes);
+                } else {
+                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
+                    dev_ptrs[name] = d_dense_slab + cur;
+                    is_packed[name] = false;
+                    dev_gtype[name] = e.ggml_type;
+                    dev_nbytes[name] = e.nbytes;
+                    cur += align256(e.nbytes);
+                }
             }
             if (!pack_names.empty()) {
-                uint8_t* d_tmp = nullptr;
-                CUDA_CHECK(cudaMalloc(&d_tmp, max_pack_raw));
                 size_t pcur = 0;
                 for (const auto& name : pack_names) {
                     const auto& e = mf.entry(name);
@@ -853,9 +897,17 @@ struct Qwen4IQEngine {
                     int N = (int)e.shape[0], K = (int)e.shape[1];
                     size_t rb = e.nbytes / (size_t)N;
                     int total_w = ((N + 15) >> 4) * (K >> 5);
-                    #define CALL_RP(GT) k_repack_to_s8tc<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(d_tmp, d_dense_s8tc + pcur, N, K, rb)
-                    DISPATCH_S8TC_TYPE(e.ggml_type, CALL_RP);
-                    #undef CALL_RP
+                    bool to_q4 = should_hc_q4(name, e.ggml_type);
+                    uint32_t dst_gt = to_q4 ? GGML_TYPE_Q4_0 : e.ggml_type;
+                    if (to_q4) {
+                        #define CALL_HC_Q4(GT) k_repack_lmhead_to_df_q4_0<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(d_tmp, reinterpret_cast<s8tc_tile_q4_0*>(d_dense_s8tc + pcur), N, K, rb)
+                        DISPATCH_S8TC_TYPE(e.ggml_type, CALL_HC_Q4);
+                        #undef CALL_HC_Q4
+                    } else {
+                        #define CALL_RP(GT) k_repack_to_s8tc<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(d_tmp, d_dense_s8tc + pcur, N, K, rb)
+                        DISPATCH_S8TC_TYPE(e.ggml_type, CALL_RP);
+                        #undef CALL_RP
+                    }
                     if (make_df_lm_q4 && name == "lm_head") {
                         size_t q4_bytes = (size_t)((N + 15) >> 4) * (size_t)(K >> 5) * sizeof(s8tc_tile_q4_0);
                         CUDA_CHECK(cudaMalloc(&d_df_lm_q4, q4_bytes));
@@ -866,11 +918,13 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     dev_ptrs[name] = d_dense_s8tc + pcur;
                     is_packed[name] = true;
-                    size_t pb = (size_t)((N + 15) >> 4) * (size_t)(K >> 5) * s8tc_tile_bytes_rt(e.ggml_type);
+                    dev_gtype[name] = dst_gt;
+                    size_t pb = (size_t)((N + 15) >> 4) * (size_t)(K >> 5) * s8tc_tile_bytes_rt(dst_gt);
+                    dev_nbytes[name] = to_q4 ? pb : e.nbytes;
                     pcur += align256(pb);
                 }
-                CUDA_CHECK(cudaFree(d_tmp));
             }
+            if (d_tmp) CUDA_CHECK(cudaFree(d_tmp));
         }
         {
             const auto& e_emb = mf.entry("embed_tokens");
@@ -913,17 +967,19 @@ struct Qwen4IQEngine {
         };
         auto get_mat = [&](const std::string& name) -> GMat {
             const auto& e = mf.entry(name);
-            if (e.ggml_type != GGML_TYPE_BF16 && e.ggml_type != GGML_TYPE_F32 && !is_supported_quant_dispatch(e.ggml_type)) {
-                fprintf(stderr, "ERROR: unsupported dense tensor '%s' ggml_type=%u\n", name.c_str(), e.ggml_type);
+            uint32_t gt = dev_gtype.count(name) ? dev_gtype.at(name) : e.ggml_type;
+            size_t   nb = dev_nbytes.count(name) ? dev_nbytes.at(name) : e.nbytes;
+            if (gt != GGML_TYPE_BF16 && gt != GGML_TYPE_F32 && !is_supported_quant_dispatch(gt)) {
+                fprintf(stderr, "ERROR: unsupported dense tensor '%s' ggml_type=%u\n", name.c_str(), gt);
                 std::exit(1);
             }
             GMat m;
             m.ptr = dev_ptrs.at(name);
-            m.gtype = e.ggml_type;
+            m.gtype = gt;
             m.N = (int)e.shape[0];
             m.K = (e.ndim >= 2) ? (int)e.shape[1] : 1;
-            m.nbytes = e.nbytes;
-            m.row_bytes = (m.N > 0) ? (e.nbytes / (size_t)m.N) : 0;
+            m.nbytes = nb;
+            m.row_bytes = (m.N > 0) ? (nb / (size_t)m.N) : 0;
             m.is_s8tc = is_packed[name];
             return m;
         };
@@ -1428,42 +1484,25 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaHostAlloc(&h_pos_io,     4 * sizeof(int),       cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_anchor_io,  sizeof(int64_t),       cudaHostAllocDefault));
 
+        int C_ex = std::max(max_verify_T, 64); // Exact-path Q8_1 buffers only used for B <= 64 (or max_verify_T)!
         CUDA_CHECK(cudaMalloc(&d_hyper,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_normed, (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_hc_down_inj_f32, (size_t)C * 264 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_hc_down, (size_t)C * 256 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_hc_up,   (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_mixed,   (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_inj_w,   (size_t)C * 4 * sizeof(float)));
 
-        CUDA_CHECK(cudaMalloc(&d_q8_8192, (size_t)C * 256 * sizeof(block_q8_1)));
-        CUDA_CHECK(cudaMalloc(&d_q8_256,  (size_t)C * 8   * sizeof(block_q8_1)));
-        CUDA_CHECK(cudaMalloc(&d_q8_2048, (size_t)C * 64  * sizeof(block_q8_1)));
-        CUDA_CHECK(cudaMalloc(&d_q8_4096, (size_t)C * 128 * sizeof(block_q8_1)));
-        CUDA_CHECK(cudaMalloc(&d_q8_512,  (size_t)C * 16  * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&d_q8_8192, (size_t)C_ex * 256 * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&d_q8_256,  (size_t)C_ex * 8   * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&d_q8_2048, (size_t)C    * 64  * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&d_q8_4096, (size_t)C_ex * 128 * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&d_q8_512,  (size_t)C_ex * 16  * sizeof(block_q8_1)));
 
+        // d_ple_emb (async Layer-0 lookup) and d_ple_gvn (deferred verify commit) stay dedicated!
         CUDA_CHECK(cudaMalloc(&d_ple_emb, (size_t)C * PLE_IN_DIM * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_ple_k,   (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_ple_kn,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_ple_qn,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_ple_v,   (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_ple_gv,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_ple_gvn, (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
-
-        CUDA_CHECK(cudaMalloc(&d_gdn_qkvz,  (size_t)C * 12288 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_gdn_ba_f32,(size_t)C * 64 * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_gdn_core,  (size_t)C * 4096 * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_block_out, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
 
-        CUDA_CHECK(cudaMalloc(&d_q_raw,    (size_t)C * 8192 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_k_raw,    (size_t)C * 512 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_v_raw,    (size_t)C * 512 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_idx_qk,   (size_t)C * 640 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_q_rot,    (size_t)C * 4096 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_q_gate,   (size_t)C * 4096 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_attn_out, (size_t)C * 4096 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_idx_q_s8, (size_t)C * 4 * 128 * sizeof(int8_t)));
-        CUDA_CHECK(cudaMalloc(&d_idx_q_sc, (size_t)C * 4 * sizeof(float)));
         // Score buffer: static allocates max_groups; dynamic starts at min(max_groups, 16384) (64K tok = 1 MiB) and grows 4x!
         if (dynamic_ctx) {
             scores_cap_groups = std::min(max_groups, 16384);
@@ -1474,14 +1513,8 @@ struct Qwen4IQEngine {
             idx_batch = (max_groups <= 32768) ? 64 : 16;
         }
         CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_qsa_topk,   (size_t)C * 512 * sizeof(int)));
-        // Split-KV scratch (n_splits=16 for ALL verify sizes T=1..max_verify_T -> 100% 0-DIFF parity!)
         size_t max_part_slots = std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1);
-        CUDA_CHECK(cudaMalloc(&d_part_O, max_part_slots * 256 * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_part_m, max_part_slots * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_part_l, max_part_slots * sizeof(float)));
 
-        CUDA_CHECK(cudaMalloc(&d_router_logits, (size_t)C * 256 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_topk_ids,      (size_t)C * 8 * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_topk_w,        (size_t)C * 8 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_exp_cnt,       256 * sizeof(int)));
@@ -1497,14 +1530,6 @@ struct Qwen4IQEngine {
         // Exact prefill/verify path runs for (is_verify || B <= 64); size d_hc_part4 for at least 64 rows
         // to prevent OOB writes on 14-20 GiB GPUs where max_verify_T == 16 and prefill chunks have 17 <= B <= 64.
         CUDA_CHECK(cudaMalloc(&d_hc_part4,      (size_t)4 * std::max(max_verify_T, 64) * 260 * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_moe_inter_q8,  (size_t)C * 8 * 16 * sizeof(block_q8_1)));
-        CUDA_CHECK(cudaMalloc(&d_moe_part8,     (size_t)C * 8 * HIDDEN_SIZE * sizeof(float)));
-
-        CUDA_CHECK(cudaMalloc(&d_sh_g,        (size_t)C * 512 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_sh_u,        (size_t)C * 512 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_sh_act,      (size_t)C * 512 * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_sh_out,      (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
-        CUDA_CHECK(cudaMalloc(&d_sh_gate_f32, (size_t)C * sizeof(float)));
 
         CUDA_CHECK(cudaMalloc(&d_lm_part_v, (size_t)max_verify_T * 512 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_lm_part_i, (size_t)max_verify_T * 512 * sizeof(int)));
@@ -1513,17 +1538,109 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_pf_W_bf16, (size_t)12288 * 2048 * sizeof(__nv_bfloat16)));
         if (enable_wy) CUDA_CHECK(cudaMalloc(&d_pf_A_f16, (size_t)C * 4096 * sizeof(half)));
 
-        // Wave 4.5 Chunk-64 WY Gated DeltaNet prefill workspace (~37.6 MiB at C=1024, 0 MiB on 12GB GPUs!)
-        if (enable_wy) {
-            int C_pad = ((C + 63) / 64) * 64;
-            int n_ch_max = C_pad / 64;
-            CUDA_CHECK(cudaMalloc(&d_wy_W,     (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_wy_U,     (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_wy_Q,     (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_wy_K,     (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_wy_Mqk,   (size_t)32 * n_ch_max * 64 * 64 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_wy_Glast, (size_t)32 * n_ch_max * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_wy_halo,  (size_t)(n_ch_max + 1) * 3 * GDN_QKV_DIM * sizeof(float)));
+        // Shared Scratch Arena for 5 strictly non-overlapping phase groups (~110 MiB VRAM saved, 0-diff!):
+        //   Group A: Layer-1 PLE temp (k, kn, qn, v, gv)
+        //   Group B: GDN sub-block (qkvz, ba_f32, core, WY buffers)
+        //   Group C: QSA sub-block (q/k/v/idx/rot/gate/attn/topk/splitkv)
+        //   Group D: MoE + Shared sub-block (part8, inter_q8, router_logits, sh_g/u/act/out/gate)
+        //   Group E: HC up temp (d_hc_up)
+        {
+            auto bump = [](size_t& off, size_t sz) -> size_t { size_t r = off; off += align256(sz); return r; };
+            size_t szA = 0, szB = 0, szC = 0, szD = 0, szE = 0;
+            size_t o_ple_k   = bump(szA, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+            size_t o_ple_kn  = bump(szA, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+            size_t o_ple_qn  = bump(szA, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+            size_t o_ple_v   = bump(szA, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16));
+            size_t o_ple_gv  = bump(szA, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+
+            size_t o_gdn_qkvz   = bump(szB, (size_t)C * 12288 * sizeof(__nv_bfloat16));
+            size_t o_gdn_ba_f32 = bump(szB, (size_t)C * 64 * sizeof(float));
+            size_t o_gdn_core   = bump(szB, (size_t)C * 4096 * sizeof(__nv_bfloat16));
+            size_t o_wy_W = 0, o_wy_U = 0, o_wy_Q = 0, o_wy_K = 0, o_wy_Mqk = 0, o_wy_Glast = 0, o_wy_halo = 0;
+            if (enable_wy) {
+                int C_pad = ((C + 63) / 64) * 64;
+                int n_ch_max = C_pad / 64;
+                o_wy_W     = bump(szB, (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16));
+                o_wy_U     = bump(szB, (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16));
+                o_wy_Q     = bump(szB, (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16));
+                o_wy_K     = bump(szB, (size_t)32 * C_pad * 128 * sizeof(__nv_bfloat16));
+                o_wy_Mqk   = bump(szB, (size_t)32 * n_ch_max * 64 * 64 * sizeof(__nv_bfloat16));
+                o_wy_Glast = bump(szB, (size_t)32 * n_ch_max * sizeof(float));
+                o_wy_halo  = bump(szB, (size_t)(n_ch_max + 1) * 3 * GDN_QKV_DIM * sizeof(float));
+            }
+
+            size_t o_q_raw    = bump(szC, (size_t)C * 8192 * sizeof(__nv_bfloat16));
+            size_t o_k_raw    = bump(szC, (size_t)C * 512 * sizeof(__nv_bfloat16));
+            size_t o_v_raw    = bump(szC, (size_t)C * 512 * sizeof(__nv_bfloat16));
+            size_t o_idx_qk   = bump(szC, (size_t)C * 640 * sizeof(__nv_bfloat16));
+            size_t o_q_rot    = bump(szC, (size_t)C * 4096 * sizeof(__nv_bfloat16));
+            size_t o_q_gate   = bump(szC, (size_t)C * 4096 * sizeof(__nv_bfloat16));
+            size_t o_attn_out = bump(szC, (size_t)C * 4096 * sizeof(__nv_bfloat16));
+            size_t o_idx_q_s8 = bump(szC, (size_t)C * 4 * 128 * sizeof(int8_t));
+            size_t o_idx_q_sc = bump(szC, (size_t)C * 4 * sizeof(float));
+            size_t o_qsa_topk = bump(szC, (size_t)C * 512 * sizeof(int));
+            size_t o_part_O   = bump(szC, max_part_slots * 256 * sizeof(float));
+            size_t o_part_m   = bump(szC, max_part_slots * sizeof(float));
+            size_t o_part_l   = bump(szC, max_part_slots * sizeof(float));
+
+            size_t o_moe_part8     = bump(szD, (size_t)C * 8 * HIDDEN_SIZE * sizeof(float));
+            size_t o_moe_inter_q8  = bump(szD, (size_t)C * 8 * 16 * sizeof(block_q8_1));
+            size_t o_router_logits = bump(szD, (size_t)C * 256 * sizeof(float));
+            size_t o_sh_g          = bump(szD, (size_t)C * 512 * sizeof(__nv_bfloat16));
+            size_t o_sh_u          = bump(szD, (size_t)C * 512 * sizeof(__nv_bfloat16));
+            size_t o_sh_act        = bump(szD, (size_t)C * 512 * sizeof(__nv_bfloat16));
+            size_t o_sh_out        = bump(szD, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16));
+            size_t o_sh_gate_f32   = bump(szD, (size_t)C * sizeof(float));
+
+            size_t o_hc_up = bump(szE, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+
+            size_t arena_bytes = std::max({szA, szB, szC, szD, szE});
+            CUDA_CHECK(cudaMalloc(&d_scratch_arena, arena_bytes));
+            auto at = [&](size_t off) -> uint8_t* { return d_scratch_arena + off; };
+
+            d_ple_k   = reinterpret_cast<__nv_bfloat16*>(at(o_ple_k));
+            d_ple_kn  = reinterpret_cast<__nv_bfloat16*>(at(o_ple_kn));
+            d_ple_qn  = reinterpret_cast<__nv_bfloat16*>(at(o_ple_qn));
+            d_ple_v   = reinterpret_cast<__nv_bfloat16*>(at(o_ple_v));
+            d_ple_gv  = reinterpret_cast<__nv_bfloat16*>(at(o_ple_gv));
+
+            d_gdn_qkvz   = reinterpret_cast<__nv_bfloat16*>(at(o_gdn_qkvz));
+            d_gdn_ba_f32 = reinterpret_cast<float*>(at(o_gdn_ba_f32));
+            d_gdn_core   = reinterpret_cast<__nv_bfloat16*>(at(o_gdn_core));
+            if (enable_wy) {
+                d_wy_W     = reinterpret_cast<__nv_bfloat16*>(at(o_wy_W));
+                d_wy_U     = reinterpret_cast<__nv_bfloat16*>(at(o_wy_U));
+                d_wy_Q     = reinterpret_cast<__nv_bfloat16*>(at(o_wy_Q));
+                d_wy_K     = reinterpret_cast<__nv_bfloat16*>(at(o_wy_K));
+                d_wy_Mqk   = reinterpret_cast<__nv_bfloat16*>(at(o_wy_Mqk));
+                d_wy_Glast = reinterpret_cast<float*>(at(o_wy_Glast));
+                d_wy_halo  = reinterpret_cast<float*>(at(o_wy_halo));
+            }
+
+            d_q_raw    = reinterpret_cast<__nv_bfloat16*>(at(o_q_raw));
+            d_k_raw    = reinterpret_cast<__nv_bfloat16*>(at(o_k_raw));
+            d_v_raw    = reinterpret_cast<__nv_bfloat16*>(at(o_v_raw));
+            d_idx_qk   = reinterpret_cast<__nv_bfloat16*>(at(o_idx_qk));
+            d_q_rot    = reinterpret_cast<__nv_bfloat16*>(at(o_q_rot));
+            d_q_gate   = reinterpret_cast<__nv_bfloat16*>(at(o_q_gate));
+            d_attn_out = reinterpret_cast<__nv_bfloat16*>(at(o_attn_out));
+            d_idx_q_s8 = reinterpret_cast<int8_t*>(at(o_idx_q_s8));
+            d_idx_q_sc = reinterpret_cast<float*>(at(o_idx_q_sc));
+            d_qsa_topk = reinterpret_cast<int*>(at(o_qsa_topk));
+            d_part_O   = reinterpret_cast<float*>(at(o_part_O));
+            d_part_m   = reinterpret_cast<float*>(at(o_part_m));
+            d_part_l   = reinterpret_cast<float*>(at(o_part_l));
+
+            d_moe_part8     = reinterpret_cast<float*>(at(o_moe_part8));
+            d_moe_inter_q8  = reinterpret_cast<block_q8_1*>(at(o_moe_inter_q8));
+            d_router_logits = reinterpret_cast<float*>(at(o_router_logits));
+            d_sh_g          = reinterpret_cast<__nv_bfloat16*>(at(o_sh_g));
+            d_sh_u          = reinterpret_cast<__nv_bfloat16*>(at(o_sh_u));
+            d_sh_act        = reinterpret_cast<__nv_bfloat16*>(at(o_sh_act));
+            d_sh_out        = reinterpret_cast<__nv_bfloat16*>(at(o_sh_out));
+            d_sh_gate_f32   = reinterpret_cast<float*>(at(o_sh_gate_f32));
+
+            d_hc_up = reinterpret_cast<__nv_bfloat16*>(at(o_hc_up));
         }
 
         if (has_dflash) {
@@ -1540,8 +1657,8 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_df_gu,       8 * 12288 * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_df_dn,       8 * 2048 * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_df_hproj,    8 * 256 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_df_q8_10240, (size_t)C * 320 * sizeof(block_q8_1)));
-            CUDA_CHECK(cudaMalloc(&d_df_q8_2048,  (size_t)C * 64 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&d_df_q8_10240, (size_t)C_ex * 320 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&d_df_q8_2048,  (size_t)C_ex * 64 * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc(&d_df_q8_6144,  8 * 192 * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc(&d_df_part_v,   7 * DF_TOPK_BLOCKS_IQ * 16 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_df_part_i,   7 * DF_TOPK_BLOCKS_IQ * 16 * sizeof(int)));
@@ -2792,6 +2909,8 @@ int main(int argc, char** argv) {
     bool kv_trim_idle = false;
     int  prefix_cache_slots = 4;
     bool ple_async = true;
+    int   hc_q4_mode          = 3;    // 0=off, 1=down_inj, 2=up, 3=all (Exp 2.2)
+    bool  router_bf16_compact = true; // convert F32 moe.router -> BF16 (Exp 2.2)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -2824,6 +2943,15 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-cache-slots") prefix_cache_slots = std::stoi(next());
         else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
         else if (a == "--no-ple-async")    ple_async = false;
+        else if (a == "--no-hc-q4")        hc_q4_mode = 0;
+        else if (a == "--hc-q4-mode") {
+            std::string hm = next();
+            if      (hm == "none" || hm == "off") hc_q4_mode = 0;
+            else if (hm == "down")                hc_q4_mode = 1;
+            else if (hm == "up")                  hc_q4_mode = 2;
+            else                                  hc_q4_mode = 3;
+        }
+        else if (a == "--no-router-bf16")  router_bf16_compact = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -2860,6 +2988,8 @@ int main(int argc, char** argv) {
     eng.kv_trim_idle   = kv_trim_idle;
     eng.prefix_cache_slots = prefix_cache_slots;
     eng.ple_async      = ple_async;
+    eng.hc_q4_mode     = hc_q4_mode;
+    eng.router_bf16_compact = router_bf16_compact;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
