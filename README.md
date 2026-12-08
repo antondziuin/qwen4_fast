@@ -1,5 +1,9 @@
 # `qwen4_fast`
 
+> **Community Fork (`antondziuin/qwen4_fast`)** — Built on top of upstream [**`chenwainuo/qwen4_fast`**](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0 preserved). Adds Windows RTX 5080 16 GB (`sm_120`) fixes (16 GB `d_hc_part4` OOB fix, zero-commit Windows UVA `mmap` saving ~11.5 GiB commit, WDDM allocation ordering, 12 GB `X_q8` guard), Unsloth Dynamic / [`Qwen4-35B-A3B-GDN-SAPO v1.1.1`](https://github.com/antondziuin/Qwen4-35B-A3B-GDN-SAPO) packer support (`IQ4_NL`/`F16 -> BF16`), OpenCode compatibility fixes, and one-command Hugging Face launchers (`run_v2.ps1`, `run_t16.ps1`, `tools/launch_hf.py`) with **mandatory pre-download / pre-pack disk space verification**.  
+> **RTX 5080 16 GB (Windows 11, `v1.1.1` `13.88G` / `14.12G`, `32K` INT8 KV, `100%` 0-diff parity):** `220–244 tok/s` prose · `304–358 tok/s` coding · `382–429 tok/s` math · **`850.5 tok/s`** hybrid code edit · `5,682 tok/s` `pp2048` (`2.8×–6.7×` faster than `llama.cpp` on the same GPU).  
+> **Quickstart (`~42 GiB` peak free NVMe checked automatically before download):** `python tools/launch_hf.py --preset v2 --dry-run` · `.\run_v2.ps1 -DeleteRawShard1` · `.\run_t16.ps1 -DeleteRawShard1` — see **[`FORK_NOTES.md`](FORK_NOTES.md)** for full details, build steps, benchmarks, and OpenCode setup.
+
 **The fastest local AI for home hardware, streamlined.**  
 Zero-Python C++17 + CUDA engine for `Qwen4-35B-A3B` + `DFlash2` — **4.0×–6.5× faster** than stock `llama.cpp` (`-ngl 99`) on 16–48 GB GPUs and **7×–30×+ faster** on 12 GB home cards, with **100% `0`-diff speculative parity**, up to **1M context**, a built-in browser chat UI (`http://127.0.0.1:8080`), and an OpenAI-compatible API (`/v1`) for OpenCode on Linux and Windows.
 

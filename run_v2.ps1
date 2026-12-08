@@ -1,0 +1,67 @@
+<#
+.SYNOPSIS
+  Launch Qwen4-35B-A3B-GDN-SAPO v1.1.1 (v2-UD-Graft 13.88 GiB) + DFlash2 via tools/launch_hf.py.
+  Automatically checks disk space, downloads missing weights from Hugging Face, packs .q4iq,
+  and starts the OpenAI-compatible server for OpenCode (http://127.0.0.1:18091/v1).
+  Uses optional gitignored local_config.json when present to skip downloads for pre-packed local files.
+#>
+[CmdletBinding()]
+param(
+    [int]$Port = 18091,
+    [string]$BindHost = "127.0.0.1",
+    [string]$ModelsDir = "",
+    [string]$CacheDir = "",
+    [int]$MaxSeq = 32768,
+    [ValidateSet("bf16", "int8", "int4")]
+    [string]$Kv = "int8",
+    [ValidateSet("xhigh", "high", "low", "off")]
+    [string]$ReasoningEffort = "low",
+    [ValidateSet("hybrid", "dflash2", "nospec")]
+    [string]$Mode = "hybrid",
+    [int]$VramReserveMb = 512,
+    [int]$MaxTokens = 16384,
+    [string]$ModelId = "qwen4-fast-v2",
+    [switch]$DeleteRawShard1,
+    [switch]$DryRun,
+    [switch]$OpenBrowser
+)
+
+$ErrorActionPreference = "Stop"
+$RepoDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Launcher = Join-Path $RepoDir "tools\launch_hf.py"
+
+function Resolve-Python3 {
+    foreach ($cand in @("python", "python3", "py")) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($cmd) {
+            try {
+                $ver = & $cmd.Source -c "import sys; print(sys.version_info.major)" 2>$null
+                if ($ver -eq "3") { return $cmd.Source }
+            } catch {}
+        }
+    }
+    throw "Python 3 not found on PATH. Install Python 3.10+ and re-run."
+}
+
+$PyExe = Resolve-Python3
+$PyArgs = @(
+    "-u", $Launcher,
+    "--preset", "v2",
+    "--host", $BindHost,
+    "--port", "$Port",
+    "--max-seq", "$MaxSeq",
+    "--kv", $Kv,
+    "--reasoning-effort", $ReasoningEffort,
+    "--mode", $Mode,
+    "--vram-reserve-mb", "$VramReserveMb",
+    "--max-tokens", "$MaxTokens",
+    "--model-id", $ModelId
+)
+if ($ModelsDir)       { $PyArgs += @("--models-dir", $ModelsDir) }
+if ($CacheDir)        { $PyArgs += @("--cache-dir", $CacheDir) }
+if ($DeleteRawShard1) { $PyArgs += "--delete-raw-shard1" }
+if ($DryRun)          { $PyArgs += "--dry-run" }
+if ($OpenBrowser)     { $PyArgs += "--open" }
+
+& $PyExe @PyArgs
+exit $LASTEXITCODE
