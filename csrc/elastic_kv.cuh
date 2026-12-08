@@ -1116,9 +1116,19 @@ private:
         }
     }
 
+    size_t idx_vram_reserve_bytes() const {
+        // Reserve a small slice of Tier-0 VRAM for tiny Group-4 indexer pages (~33 B/tok)
+        // so lazy KV slabs cannot starve indexer pages into PCIe RAM at 12K..100K+ context!
+        if (cfg_.ram_budget_bytes < IDX_PAGE_BYTES || cfg_.vram_budget_bytes < (64ULL << 20)) {
+            return 0;
+        }
+        return std::min<size_t>(cfg_.vram_budget_bytes / 8ULL, 32ULL << 20);
+    }
+
     void update_kv_vram_cap() {
-        size_t avail = (cfg_.vram_budget_bytes > idx_vram_alloc_bytes_)
-                       ? (cfg_.vram_budget_bytes - idx_vram_alloc_bytes_)
+        size_t idx_hold = std::max(idx_vram_alloc_bytes_, idx_vram_reserve_bytes());
+        size_t avail = (cfg_.vram_budget_bytes > idx_hold)
+                       ? (cfg_.vram_budget_bytes - idx_hold)
                        : 0;
         vram_cap_pages_ = static_cast<int>(avail / kv_layout_.page_bytes);
     }
@@ -1127,7 +1137,8 @@ private:
     // Slab Allocators (Lazy Growth with Small-Budget Clamping)
     // ------------------------------------------------------------------------
     bool grow_kv_vram_slab() {
-        const size_t total_vram = kv_vram_alloc_bytes_ + idx_vram_alloc_bytes_;
+        const size_t idx_hold   = std::max(idx_vram_alloc_bytes_, idx_vram_reserve_bytes());
+        const size_t total_vram = kv_vram_alloc_bytes_ + idx_hold;
         if (total_vram >= cfg_.vram_budget_bytes) return false;
         const size_t rem = cfg_.vram_budget_bytes - total_vram;
         if (rem < kv_layout_.page_bytes) return false;
