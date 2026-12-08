@@ -313,6 +313,7 @@ struct Qwen4IQEngine {
     bool  hc_up_fuse          = true; // fuse HC Up + Mix Finalize + Q8_1 (Exp 2.3)
     bool  moe_v2              = true; // 8-warp MoE GU v2 + SMEM-cached 16-row MoE Down v2 (Exp 2.4)
     bool  shared_overlap      = true; // overlap Shared Expert (stream_aux) with MoE (stream) (Exp 2.5)
+    bool  proj_overlap        = true; // overlap GDN ba & QSA k/v/idx_qk on stream_aux (Exp 2.5b)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -1843,9 +1844,21 @@ struct Qwen4IQEngine {
             // Attention / GDN Sub-Block
             if (l % 4 != 3) {
                 int gi = gdn_idx++;
+                bool do_gdn_ov = (!DO_PROF && proj_overlap && exact_path && !(do_ple_async && l == 0));
                 prof_tic();
-                matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, d_gdn_qkvz, B, false, false, exact_path);
-                matmul_iq(lw.gdn_ba,   d_mixed, d_q8_2048, d_gdn_ba_f32, B, true, false, exact_path);
+                if (do_gdn_ov) {
+                    CUDA_CHECK(cudaEventRecord(ev_aux_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_aux_fork, 0));
+                    matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, d_gdn_ba_f32, B, true, false, exact_path, stream_aux);
+                    if (is_verify) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream_aux));
+                    }
+                    CUDA_CHECK(cudaEventRecord(ev_aux_join, stream_aux));
+                    matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, d_gdn_qkvz, B, false, false, exact_path);
+                } else {
+                    matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, d_gdn_qkvz, B, false, false, exact_path);
+                    matmul_iq(lw.gdn_ba,   d_mixed, d_q8_2048, d_gdn_ba_f32, B, true, false, exact_path);
+                }
                 prof_toc(StageProfiler::S_GDN_PROJ);
                 prof_tic();
                 if (!is_verify && B >= 64 && d_wy_W != nullptr) {
@@ -1856,6 +1869,7 @@ struct Qwen4IQEngine {
                         d_gdn_qkvz, d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
                     k_pf_gdn_conv1d_silu_par_iq<<<dim3(64, n_ch), 128, 0, stream>>>(
                         d_gdn_qkvz, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
+                    if (do_gdn_ov) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
                     k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
                         d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
                         d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
@@ -1868,8 +1882,11 @@ struct Qwen4IQEngine {
                         is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B);
                     if (is_verify) {
                         CUDA_CHECK(cudaMemcpyAsync(d_gdn_qkvz_save[gi], d_gdn_qkvz, (size_t)B * 12288 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        if (!do_gdn_ov) {
+                            CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        }
                     }
+                    if (do_gdn_ov) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
                     if (is_verify && B >= 64 && d_wy_W != nullptr) {
                         // Wave 4.7: Chunk-64 WY read-only GDN verify (4x faster at T=64/128!)
                         int n_ch  = (B + 63) / 64;
@@ -1895,11 +1912,23 @@ struct Qwen4IQEngine {
                 prof_toc(StageProfiler::S_GDN_PROJ);
             } else {
                 int qi = qsa_idx++;
+                bool do_qsa_ov = (!DO_PROF && proj_overlap && exact_path);
                 prof_tic();
-                matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path);
-                matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
-                matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
-                matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path);
+                if (do_qsa_ov) {
+                    CUDA_CHECK(cudaEventRecord(ev_aux_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_aux_fork, 0));
+                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, exact_path, stream_aux);
+                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, exact_path, stream_aux);
+                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, stream_aux);
+                    CUDA_CHECK(cudaEventRecord(ev_aux_join, stream_aux));
+                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, exact_path);
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
+                } else {
+                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path);
+                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
+                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
+                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path);
+                }
                 prof_toc(StageProfiler::S_QSA_PROJ);
                 prof_tic();
 
@@ -2959,6 +2988,7 @@ int main(int argc, char** argv) {
     bool  hc_up_fuse          = true; // fuse HC Up + Mix Finalize + Q8_1 (Exp 2.3)
     bool  moe_v2              = true; // 8-warp MoE GU v2 + SMEM-cached 16-row MoE Down v2 (Exp 2.4)
     bool  shared_overlap      = true; // overlap Shared Expert (stream_aux) with MoE (stream) (Exp 2.5)
+    bool  proj_overlap        = true; // overlap GDN ba & QSA k/v/idx_qk on stream_aux (Exp 2.5b)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3003,6 +3033,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-hc-fuse")      hc_up_fuse = false;
         else if (a == "--no-moe-v2")       moe_v2 = false;
         else if (a == "--no-shared-overlap") shared_overlap = false;
+        else if (a == "--no-proj-overlap")   proj_overlap = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3044,6 +3075,7 @@ int main(int argc, char** argv) {
     eng.hc_up_fuse     = hc_up_fuse;
     eng.moe_v2         = moe_v2;
     eng.shared_overlap = shared_overlap;
+    eng.proj_overlap   = proj_overlap;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
