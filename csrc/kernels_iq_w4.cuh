@@ -2284,7 +2284,8 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     const float* __restrict__ conv_w,       // [8192, 4] F32
     float* __restrict__ conv_state,         // [3, 8192] F32
     float* __restrict__ preconv_save,       // optional [B, 8192] F32
-    int B, int commit_n
+    int B, int commit_n,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int c = blockIdx.x * 128 + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
@@ -2293,6 +2294,24 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     float h1 = conv_state[1 * GDN_QKV_DIM + c];
     float h2 = conv_state[2 * GDN_QKV_DIM + c];
     float s0 = h0, s1 = h1, s2 = h2;
+
+    if (tree != nullptr && tree->is_tree && commit_n == 0 && B <= 16) {
+        float pre[16];
+        for (int b = 0; b < B; ++b) {
+            float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+            pre[b] = x;
+            if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
+            int p1 = (int)tree->parent[b];
+            int p2 = (p1 >= 0) ? (int)tree->parent[p1] : -1;
+            int p3 = (p2 >= 0) ? (int)tree->parent[p2] : -1;
+            float v2 = (p1 >= 0) ? pre[p1] : h2;
+            float v1 = (p2 >= 0) ? pre[p2] : ((p1 >= 0) ? h2 : h1);
+            float v0 = (p3 >= 0) ? pre[p3] : ((p2 >= 0) ? h2 : ((p1 >= 0) ? h1 : h0));
+            float y = fmaf(v0, w0, fmaf(v1, w1, fmaf(v2, w2, x * w3)));
+            qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+        }
+        return;
+    }
 
     for (int b = 0; b < B; ++b) {
         float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
