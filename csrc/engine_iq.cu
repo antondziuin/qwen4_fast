@@ -112,6 +112,7 @@ struct WinMmapUVA {
 
 #include "model_format_iq.hpp"
 #include "kernels_iq_sm86.cuh"
+#include "prefix_cache.cuh"
 
 using namespace q4iq;
 
@@ -327,6 +328,8 @@ struct Qwen4IQEngine {
     bool kv_trim_idle = false;
     ElasticKvManager kv_mgr;
     int* h_topk_stage = nullptr; // pinned host buffer for Tier 2 SSD demand paging
+    int prefix_cache_slots = 4;
+    HybridPrefixCache prefix_cache;
 
     ~Qwen4IQEngine() {
         if (h_topk_stage) {
@@ -1333,6 +1336,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
+        prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
     }
@@ -1521,6 +1525,7 @@ struct Qwen4IQEngine {
     void reset_state() {
         cur_pos = 0;
         df_ctx_len = 0;
+        prefix_cache.invalidate_all();
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -2268,11 +2273,37 @@ struct Qwen4IQEngine {
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids, bool* ok_out = nullptr) {
         if (ok_out) *ok_out = true;
-        reset_state();
         int N = (int)ids.size();
+        int start_pos = 0;
+        int slot_idx = prefix_cache.find_best_slot(ids);
+        if (slot_idx >= 0) {
+            start_pos = prefix_cache.restore_checkpoint(
+                slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            if (dynamic_ctx) {
+                kv_mgr.truncate_to(start_pos, stream);
+            }
+            cur_pos = start_pos;
+            df_ctx_len = start_pos;
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+            prefix_cache.invalidate_after(start_pos);
+            prefix_cache.live_tokens.assign(ids.begin(), ids.begin() + start_pos);
+        } else {
+            if (prefix_cache.enabled) prefix_cache.misses++;
+            reset_state();
+        }
+
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0; p < N; p += pf_chunk) {
-            int B = std::min(pf_chunk, N - p);
+        int ckpt_target = (prefix_cache.enabled && N > 64) ? (((N - 1) / 64) * 64) : 0;
+        int p = start_pos;
+        while (p < N) {
+            int rem = N - p;
+            int B = std::min(pf_chunk, rem);
+            // Land cleanly on ckpt_target (64-aligned, strictly < N) so we can save a prefix checkpoint!
+            if (ckpt_target > p && p + B > ckpt_target) {
+                B = ckpt_target - p;
+            }
             if (!ensure_dynamic_ctx(p + B, p)) {
                 fprintf(stderr, "WARNING: ElasticKV memory exhausted during prefill at pos=%d/%d\n", p, N);
                 if (ok_out) *ok_out = false;
@@ -2288,13 +2319,22 @@ struct Qwen4IQEngine {
                 if (skip == 0) {
                     dflash2_commit_ctx(B, nullptr, p);
                 } else {
-                    int rem = B - skip;
+                    int df_rem = B - skip;
                     CUDA_CHECK(cudaMemcpyAsync(d_df_taps, d_df_taps + (size_t)skip * 10240,
-                        (size_t)rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                    dflash2_commit_ctx(rem, nullptr, p + skip);
+                        (size_t)df_rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+                    dflash2_commit_ctx(df_rem, nullptr, p + skip);
                 }
             }
             cur_pos = p + B;
+            p = cur_pos;
+            if (prefix_cache.enabled && p == ckpt_target && p > start_pos) {
+                prefix_cache.save_checkpoint(
+                    p, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            }
+        }
+        if (prefix_cache.enabled) {
+            prefix_cache.live_tokens.assign(ids.begin(), ids.end());
         }
         int64_t next_tok = 0;
         CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
@@ -2333,9 +2373,11 @@ struct Qwen4IQEngine {
                 cudaGraphExec_t g = sparse ? graph_t1_sparse : graph_t1_dense;
                 CUDA_CHECK(cudaGraphLaunch(g, stream));
             }
+            int64_t fed_tok = tok;
             CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             cur_pos += 1;
+            if (prefix_cache.enabled) prefix_cache.live_tokens.push_back(fed_tok);
             out.push_back(tok);
             if (stream_tokens) { printf("T %lld\n", (long long)tok); fflush(stdout); }
             if (is_stop(tok)) break;
@@ -2527,6 +2569,9 @@ struct Qwen4IQEngine {
             }
             cur_pos += n_acc;
             if (has_dflash) df_ctx_len = cur_pos;
+            if (prefix_cache.enabled) {
+                for (int k = 0; k < n_acc; ++k) prefix_cache.live_tokens.push_back(draft_blk[k]);
+            }
             steps++;
             total_acc += n_acc;
 
@@ -2655,6 +2700,7 @@ int main(int argc, char** argv) {
     std::string kv_ssd_dir = "";
     int  kv_ssd_mb   = 0;
     bool kv_trim_idle = false;
+    int  prefix_cache_slots = 4;
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool profile_bd   = false;
@@ -2682,6 +2728,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv-ssd-dir")      kv_ssd_dir   = next();
         else if (a == "--kv-ssd-mb")       kv_ssd_mb    = std::stoi(next());
         else if (a == "--kv-trim-idle")    kv_trim_idle = true;
+        else if (a == "--prefix-cache-slots") prefix_cache_slots = std::stoi(next());
+        else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
@@ -2714,6 +2762,7 @@ int main(int argc, char** argv) {
     eng.kv_ssd_dir     = kv_ssd_dir;
     eng.kv_ssd_mb      = kv_ssd_mb;
     eng.kv_trim_idle   = kv_trim_idle;
+    eng.prefix_cache_slots = prefix_cache_slots;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();

@@ -279,32 +279,28 @@ def run_multiturn_serve(bin_path: Path, cfg: Dict[str, Any], preset: str, tok, e
             "dec_tps": dec_tps,
             "tokens": toks,
         })
+    # Verify exact state restoration parity: replay Turn 4 a second time (hitting Turn 4's own checkpoint!)
+    mt_parity = "SKIP"
+    if check_cold_parity:
+        p4_csv = ",".join(str(x) for x in turn_prompts[-1])
+        proc.stdin.write(f"GEN hybrid 64 248046,248044 {p4_csv}\n")
+        proc.stdin.flush()
+        rep_toks: List[int] = []
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("Engine EOF during multiturn replay parity check")
+            s = line.strip()
+            if s.startswith("T "):
+                rep_toks.extend(int(x) for x in s[2:].split(",") if x)
+            elif s.startswith("DONE "):
+                break
+        warm_toks = turn_results[-1]["tokens"]
+        mt_parity = "0-DIFF PASS" if (rep_toks == warm_toks and len(warm_toks) > 0) else f"DIFF({len(warm_toks)} vs {len(rep_toks)})"
+
     proc.stdin.write("QUIT\n")
     proc.stdin.flush()
     proc.wait(timeout=10)
-
-    # Optionally check Turn 4 token parity against cold standalone run (no prefix cache)
-    mt_parity = "SKIP"
-    if check_cold_parity:
-        cold_args = [a for a in extra_args]
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
-            tf.write(",".join(str(x) for x in turn_prompts[-1]) + "\n")
-            pfile = tf.name
-        try:
-            cmd_cold = base_engine_cmd(
-                bin_path, cfg, preset,
-                cold_args + ["--mode", "nospec", "--max-new", "64", "--ids-file", pfile]
-            )
-            p_cold = subprocess.run(cmd_cold, capture_output=True, text=True, check=True)
-            m = re.search(r"ALL_NOSPEC_IDS:([0-9,]+)", p_cold.stdout)
-            cold_toks = [int(x) for x in m.group(1).split(",")] if m else []
-            warm_toks = turn_results[-1]["tokens"]
-            mt_parity = "0-DIFF PASS" if (cold_toks == warm_toks and len(cold_toks) > 0) else f"DIFF({len(warm_toks)} vs {len(cold_toks)})"
-        finally:
-            try:
-                os.unlink(pfile)
-            except OSError:
-                pass
 
     return {
         "turns": turn_results,

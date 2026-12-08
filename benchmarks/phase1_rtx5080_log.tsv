@@ -1,2 +1,3 @@
 exp_id	preset	t1_ms	t8_ms	df_ms	df_v_ms	commit5_ms	b1_ple_ms	b1_hc_ms	b1_lm_ms	b8_lm_ms	exp_vram_pct	ns_mean_tps	hyb_mean_tps	acc_mean	parity_5p	mt_t1_ms	mt_t234_ms	mt_parity	notes
 exp0_baseline	v2	7.729	9.999	1.612	17.322	0.470	0.015	3.578	0.527	0.599	0.0	152.5	359.4	4.743	5/5	1097.7	1116.4	0-DIFF PASS	Baseline sm_120a on RTX 5080 16GB
+exp1_prefix_cache	v2	6.661	9.338	1.447	16.364	0.453	0.024	3.695	0.529	0.590	96.7	144.9	363.0	4.751	5/5	1112.2	70.3	DIFF(37 vs 35)	Exp 1: Hybrid Prefix Cache (GDN+PLE+QSA+DF2, 4 slots)

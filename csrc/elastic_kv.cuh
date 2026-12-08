@@ -858,6 +858,96 @@ public:
         stats_.ssd_reads        = 0;
     }
 
+    // ------------------------------------------------------------------------
+    // truncate_to: Keep prefix pages [0 .. keep_tokens/64 - 1] intact and
+    // reclaim tail pages >= keep_tokens/64 for Hybrid Prefix Caching!
+    // Requires keep_tokens % KV_PAGE_TOKENS == 0.
+    // ------------------------------------------------------------------------
+    void truncate_to(int keep_tokens, cudaStream_t stream) {
+        if (!initialized_) return;
+        if (keep_tokens <= 0) {
+            reset_sequence(stream);
+            return;
+        }
+        const int keep_kv_pages  = keep_tokens >> KV_PAGE_SHIFT;
+        const int keep_groups    = keep_tokens >> 2;
+        const int keep_idx_pages = (keep_groups + IDX_PAGE_GROUPS - 1) >> IDX_PAGE_SHIFT;
+
+        const int active_kv  = std::max(stats_.active_kv_pages, highest_touched_kv_page_);
+        const int active_idx = std::max(stats_.active_idx_pages, highest_touched_idx_page_);
+        if (keep_kv_pages >= active_kv && keep_idx_pages >= active_idx) {
+            stats_.active_tokens = keep_tokens;
+            return;
+        }
+
+        cudaError_t rc = cudaStreamSynchronize(stream);
+        if (rc != cudaSuccess && rc != cudaErrorCudartUnloading) cudaGetLastError();
+
+        if (keep_kv_pages < active_kv) {
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                for (int p = keep_kv_pages; p < active_kv; ++p) {
+                    int key = page_key(l, p);
+                    KvPageMeta& m = kv_meta_[key];
+                    if (m.tier == KvTier::VRAM) {
+                        vram_lru_.remove(key, kv_meta_);
+                        if (m.slot_id >= 0) vram_free_slots_.push_back(m.slot_id);
+                        if (stats_.vram_pages_total > 0) stats_.vram_pages_total--;
+                    } else if (m.tier == KvTier::RAM_UVA) {
+                        ram_lru_.remove(key, kv_meta_);
+                        if (m.slot_id >= 0 && !ram_slots_[m.slot_id].is_overflow) {
+                            ram_free_slots_.push_back(m.slot_id);
+                        }
+                        if (stats_.ram_pages_total > 0) stats_.ram_pages_total--;
+                    } else if (m.tier == KvTier::NVME_SSD) {
+                        if (m.ssd_slot >= 0) ssd_free_slots_.push_back(m.ssd_slot);
+                        if (layer_ssd_count_[l] > 0) layer_ssd_count_[l]--;
+                        if (stats_.ssd_pages_total > 0) stats_.ssd_pages_total--;
+                    }
+                    m.tier      = KvTier::UNALLOC;
+                    m.ssd_clean = 0;
+                    m.slot_id   = -1;
+                    m.ssd_slot  = -1;
+                    m.lru_prev  = -1;
+                    m.lru_next  = -1;
+                    h_kv_ptrs_[l][p] = nullptr;
+                }
+                int n_clr = active_kv - keep_kv_pages;
+                cudaMemsetAsync(d_kv_page_ptrs_[l] + keep_kv_pages, 0,
+                                static_cast<size_t>(n_clr) * sizeof(uint8_t*), stream);
+                kv_dirty_min_[l] = INT_MAX;
+                kv_dirty_max_[l] = -1;
+            }
+            highest_touched_kv_page_ = keep_kv_pages;
+            stats_.active_kv_pages   = keep_kv_pages;
+        }
+
+        if (keep_idx_pages < active_idx) {
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                for (int ip = keep_idx_pages; ip < active_idx; ++ip) {
+                    int ikey = idx_key(l, ip);
+                    IdxPageMeta& im = idx_meta_[ikey];
+                    if (im.tier == KvTier::VRAM && im.slot_id >= 0) {
+                        idx_vram_free_slots_.push_back(im.slot_id);
+                    } else if (im.tier == KvTier::RAM_UVA && im.slot_id >= 0) {
+                        idx_ram_free_slots_.push_back(im.slot_id);
+                    }
+                    im.tier    = KvTier::UNALLOC;
+                    im.slot_id = -1;
+                    h_idx_ptrs_[l][ip] = nullptr;
+                }
+                int n_clr = active_idx - keep_idx_pages;
+                cudaMemsetAsync(d_idx_page_ptrs_[l] + keep_idx_pages, 0,
+                                static_cast<size_t>(n_clr) * sizeof(uint8_t*), stream);
+                idx_dirty_min_[l] = INT_MAX;
+                idx_dirty_max_[l] = -1;
+            }
+            highest_touched_idx_page_ = keep_idx_pages;
+            stats_.active_idx_pages   = keep_idx_pages;
+        }
+
+        stats_.active_tokens = keep_tokens;
+    }
+
 private:
     // ------------------------------------------------------------------------
     // Internal Data Structures
