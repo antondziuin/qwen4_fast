@@ -308,6 +308,8 @@ struct Qwen4IQEngine {
     cudaEvent_t ev_aux_fork = nullptr, ev_aux_join = nullptr;
     cublasHandle_t cublas_h = nullptr;
     bool ple_async = true;
+    float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
+    int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
     int max_seq = 65536;
     int max_groups = 16384;
@@ -1966,7 +1968,7 @@ struct Qwen4IQEngine {
             // MoE Router (F32) -> 1-Barrier Register Top-8 Softmax!
             prof_tic();
             matmul_iq(lw.moe_router, d_mixed, d_q8_2048, d_router_logits, B, true, false, exact_path);
-            k_router_topk8_1bar_iq<<<B, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w);
+            k_router_topk8_1bar_iq<<<B, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, moe_topk_thresh, moe_min_k);
             if (d_exp_hist != nullptr && !is_verify) {
                 launch_acc_exp_hist(l, B);
             }
@@ -2045,15 +2047,16 @@ struct Qwen4IQEngine {
             const float* next_nw = (l + 1 < NUM_LAYERS) ? layers[l + 1].ahc_norm : w_out_hc_norm;
             const float* cvec_v  = (has_cvec && h_cvec_scales[l] != 0.0f) ? (d_cvec_dirs + (size_t)l * HIDDEN_SIZE) : nullptr;
             float cvec_s         = (cvec_v != nullptr) ? (h_cvec_scales[l] * cvec_scale_mult) : 0.0f;
+            const int* dyn_topk = (moe_topk_thresh < 1.0f && moe_min_k < 8) ? d_topk_ids : nullptr;
             if (!is_verify && B > 64) {
-                k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
+                k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out, dyn_topk);
                 k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
                     cvec_v, cvec_s, next_nw, d_normed, nullptr);
             } else {
                 k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, nullptr, d_moe_part8, d_sh_out, d_sh_gate_f32, d_inj_w,
-                    cvec_v, cvec_s, next_nw, d_normed, (l + 1 < NUM_LAYERS) ? d_q8_8192 : nullptr);
+                    cvec_v, cvec_s, next_nw, d_normed, (l + 1 < NUM_LAYERS) ? d_q8_8192 : nullptr, dyn_topk);
             }
             prof_toc(StageProfiler::S_HC);
         }
@@ -2699,7 +2702,7 @@ __global__ void __launch_bounds__(256) k_acc_exp_hist(
     const int* __restrict__ topk_ids, int n, uint32_t* __restrict__ layer_hist
 ) {
     int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) atomicAdd(&layer_hist[topk_ids[i]], 1u);
+    if (i < n && topk_ids[i] >= 0) atomicAdd(&layer_hist[topk_ids[i]], 1u);
 }
 
 void Qwen4IQEngine::launch_acc_exp_hist(int layer, int B) {
@@ -2796,6 +2799,8 @@ int main(int argc, char** argv) {
     bool kv_trim_idle = false;
     int  prefix_cache_slots = 4;
     bool ple_async = true;
+    float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
+    int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool profile_bd   = false;
@@ -2826,6 +2831,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-cache-slots") prefix_cache_slots = std::stoi(next());
         else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
         else if (a == "--no-ple-async")    ple_async = false;
+        else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
+        else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
@@ -2860,6 +2867,8 @@ int main(int argc, char** argv) {
     eng.kv_trim_idle   = kv_trim_idle;
     eng.prefix_cache_slots = prefix_cache_slots;
     eng.ple_async      = ple_async;
+    eng.moe_topk_thresh = moe_topk_thresh;
+    eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();

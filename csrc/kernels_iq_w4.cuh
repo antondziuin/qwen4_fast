@@ -1134,7 +1134,8 @@ __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
     const float* __restrict__ moe_part8,      // [B, 8, 2048]
     const __nv_bfloat16* __restrict__ sh_out, // [B, 2048]
     const float* __restrict__ sh_gate_raw,    // [B]
-    __nv_bfloat16* __restrict__ block_out     // [B, 2048]
+    __nv_bfloat16* __restrict__ block_out,    // [B, 2048]
+    const int* __restrict__ topk_ids = nullptr // optional [B, 8] (skip pruned slots < 0)
 ) {
     int b = blockIdx.x, tid = threadIdx.x;
     float sg = sigmoid_f32(sh_gate_raw[b]);
@@ -1143,6 +1144,7 @@ __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
     float mf[8] = {0,0,0,0,0,0,0,0};
     #pragma unroll
     for (int k = 0; k < TOP_K; ++k) {
+        if (topk_ids != nullptr && topk_ids[(size_t)b * TOP_K + k] < 0) continue;
         const float4* mp = reinterpret_cast<const float4*>(moe_part8 + ((size_t)b * TOP_K + k) * HIDDEN_SIZE);
         float4 m0 = mp[tid * 2 + 0], m1 = mp[tid * 2 + 1];
         mf[0] += m0.x; mf[1] += m0.y; mf[2] += m0.z; mf[3] += m0.w;
@@ -2389,10 +2391,14 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_dual_16r_sk4(
 }
 
 // 1-Barrier Register Top-8 Router Softmax (race-free s_wm + s_ws, 3x faster & 100% deterministic!)
+// Optional Exp 5 Dynamic Top-K: when topk_thresh < 1.0f && min_k < 8, keeps minimum prefix k >= min_k
+// whose cumulative probability mass >= topk_thresh * sum(top-8), marking pruned slots with id = -1.
 __global__ void __launch_bounds__(256) k_router_topk8_1bar_iq(
     const float* __restrict__ logits,
     int* __restrict__ topk_ids,
-    float* __restrict__ topk_w
+    float* __restrict__ topk_w,
+    float topk_thresh = 1.0f,
+    int min_k = 8
 ) {
     int b = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     float v = logits[(size_t)b * NUM_EXPERTS + tid];
@@ -2455,8 +2461,35 @@ __global__ void __launch_bounds__(256) k_router_topk8_1bar_iq(
             if (i1 == bi) v1 = -2.0f;
         }
         if (lane < 8) {
-            topk_ids[(size_t)b * 8 + lane] = out_id[lane];
-            topk_w[(size_t)b * 8 + lane]   = out_v[lane] / wsum;
+            if (topk_thresh < 1.0f && min_k < 8) {
+                int mk = max(1, min(8, min_k));
+                float target = topk_thresh * wsum;
+                float cum = 0.0f;
+                int kept_k = 8;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    cum += out_v[k];
+                    if (k + 1 >= mk && cum >= target) {
+                        kept_k = k + 1;
+                        break;
+                    }
+                }
+                float kept_sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < kept_k) kept_sum += out_v[k];
+                }
+                if (lane < kept_k) {
+                    topk_ids[(size_t)b * 8 + lane] = out_id[lane];
+                    topk_w[(size_t)b * 8 + lane]   = out_v[lane] / kept_sum;
+                } else {
+                    topk_ids[(size_t)b * 8 + lane] = -1;
+                    topk_w[(size_t)b * 8 + lane]   = 0.0f;
+                }
+            } else {
+                topk_ids[(size_t)b * 8 + lane] = out_id[lane];
+                topk_w[(size_t)b * 8 + lane]   = out_v[lane] / wsum;
+            }
         }
     }
 }
@@ -2487,7 +2520,10 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     __syncthreads();
 
     int total = B * TOP_K;
-    for (int i = tid; i < total; i += 256) atomicAdd(&s_cnt[topk_ids[i]], 1);
+    for (int i = tid; i < total; i += 256) {
+        int e = topk_ids[i];
+        if (e >= 0) atomicAdd(&s_cnt[e], 1);
+    }
     __syncthreads();
 
     int c = s_cnt[tid];
@@ -2549,9 +2585,11 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
 
     for (int i = tid; i < total; i += 256) {
         int e = topk_ids[i];
-        int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
-        sorted_tok[pos]  = i >> 3;
-        sorted_slot[pos] = i & 7;
+        if (e >= 0) {
+            int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
+            sorted_tok[pos]  = i >> 3;
+            sorted_slot[pos] = i & 7;
+        }
     }
 }
 

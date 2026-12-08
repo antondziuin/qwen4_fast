@@ -890,6 +890,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1(
     int wid = threadIdx.x >> 5; // 0..7
     int lane = threadIdx.x & 31;
     int exp_id = topk_ids[k];
+    if (exp_id < 0) return;
     const uint8_t* base = exp_ptrs[exp_id];
 
     int sub8 = lane & 7;
@@ -953,6 +954,10 @@ __global__ void __launch_bounds__(128) k_moe_down_t1(
     if (row >= HIDDEN_SIZE) return;
 
     int exp_id = topk_ids[k];
+    if (exp_id < 0) {
+        if (lane == 0) moe_part8[(size_t)k * HIDDEN_SIZE + row] = 0.0f;
+        return;
+    }
     const uint8_t* dp = exp_ptrs[exp_id] + dn_off + (size_t)row * dn_row_bytes;
     int sub8 = lane & 7;
     int kbx  = lane >> 3; // 0 or 1
@@ -1532,7 +1537,8 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
     float cvec_scale,                             // s_l = |d_l| * scale (0.0f if off)
     const float* __restrict__ next_nw,            // [8192] F32 (nullptr to skip norm)
     __nv_bfloat16* __restrict__ next_normed,      // [B, 8192]
-    block_q8_1* __restrict__ next_q8              // [B, 256]
+    block_q8_1* __restrict__ next_q8,             // [B, 256]
+    const int* __restrict__ topk_ids = nullptr    // optional [B, 8] (skip pruned slots < 0)
 ) {
     int b = blockIdx.x;
     int s = blockIdx.y;
@@ -1551,6 +1557,7 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
         float mf[8] = {0,0,0,0,0,0,0,0};
         #pragma unroll
         for (int k = 0; k < TOP_K; ++k) {
+            if (topk_ids != nullptr && topk_ids[(size_t)b * TOP_K + k] < 0) continue;
             const float4* mp = reinterpret_cast<const float4*>(moe_part8 + ((size_t)b * TOP_K + k) * HIDDEN_SIZE);
             float4 m0 = mp[tid * 2 + 0], m1 = mp[tid * 2 + 1];
             mf[0] += m0.x; mf[1] += m0.y; mf[2] += m0.z; mf[3] += m0.w;

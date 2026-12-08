@@ -6,3 +6,6 @@ exp3_jmeans_mxfp6	v2	8.897	31.596	2.665	37.859	0.610	0.013	3.932	1.207	14.478	97
 exp4_overlap_mega	v2	7.100	9.828	1.554	18.053	0.488	0.010	4.171	0.536	0.595	96.7	137.0	344.6	4.751	5/5	1197.0	74.8	0-DIFF PASS	Exp 4: stream_aux overlapped Commit+Draft+Verify mega-graphs + pinned host I/O
 exp4b_commit_draft_overlap	v2	7.106	10.361	1.637	17.721	0.493	0.015	3.800	0.533	0.609	96.7	144.6	363.2	4.751	5/5	1086.4	69.6	0-DIFF PASS	Exp 4b: 8 lightweight graph_commit_draft overlapped on stream_aux + pinned host I/O (0 extra 40L graphs)
 exp4c_dfvocab32k	v2	6.750	9.486	0.982	16.640	0.456	0.012	3.945	0.550	0.554	96.7	144.3	341.2	4.364	5/5	0.0	0.0	SKIP	Exp 4c: Exp 4b + --df-vocab 32768 (lossless DFlash2 draft vocab cap)
+exp5_dynk_090	v2	7.749	9.368	1.451	16.573	0.450	0.014	3.697	0.528	0.532	96.7	145.8	376.9	4.788	5/5	0.0	0.0	SKIP	Exp 5: Dynamic Top-K MoE thresh=0.90 min_k=4
+exp5_dynk_085	v2	6.728	9.293	1.417	16.568	0.443	0.015	3.611	0.528	0.531	96.7	146.0	358.3	4.524	5/5	0.0	0.0	SKIP	Exp 5: Dynamic Top-K MoE thresh=0.85 min_k=4
+exp5_dynk_080	v2	6.861	9.812	1.479	14.560	0.456	0.015	4.022	0.540	0.532	96.7	146.0	363.2	4.529	5/5	0.0	0.0	SKIP	Exp 5: Dynamic Top-K MoE thresh=0.80 min_k=4
