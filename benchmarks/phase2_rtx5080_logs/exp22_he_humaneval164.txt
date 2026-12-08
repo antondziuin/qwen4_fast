@@ -1,0 +1,2 @@
+=== HumanEval-164 Summary (max_new=512, greedy) ===
+  exp22_hc_q4_router_bf16: pass@1=151/164 (92.07%) | exact_vs_ref=164/164 | avg_tps= 569.8 | avg_accept=7.145 | wall=66.3s

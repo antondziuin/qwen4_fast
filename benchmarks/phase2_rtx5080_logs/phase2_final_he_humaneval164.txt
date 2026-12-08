@@ -1,0 +1,2 @@
+=== HumanEval-164 Summary (max_new=512, greedy) ===
+  phase2_final_v2: pass@1=151/164 (92.07%) | exact_vs_ref=164/164 | avg_tps= 618.0 | avg_accept=7.128 | wall=62.8s

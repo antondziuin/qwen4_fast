@@ -35,29 +35,29 @@ static_assert(sizeof(s8tc_tile_q4_0) == 288, "s8tc_tile_q4_0 size");
 
 struct alignas(16) s8tc_tile_iq4_xs {
     uint2 q[32];     // 256 B: raw IQ4_XS nibbles -> get_int_from_table_16
-    float d[16];     //  64 B: exact FP32 (b->d * (ls - 32))
+    half  d[16];     //  32 B: compact FP16 scale (b->d * (ls - 32))
 };
-static_assert(sizeof(s8tc_tile_iq4_xs) == 320, "s8tc_tile_iq4_xs size");
+static_assert(sizeof(s8tc_tile_iq4_xs) == 288, "s8tc_tile_iq4_xs size");
 
 struct alignas(16) s8tc_tile_q4_K {
-    uint2  q[32];    // 256 B
-    float2 dm[16];   // 128 B: exact FP32 (dw, dm)
+    uint2 q[32];     // 256 B
+    half2 dm[16];    //  64 B: compact FP16 (dw, dm) -> -16.7% VRAM & BW!
 };
-static_assert(sizeof(s8tc_tile_q4_K) == 384, "s8tc_tile_q4_K size");
+static_assert(sizeof(s8tc_tile_q4_K) == 320, "s8tc_tile_q4_K size");
 
 struct alignas(16) s8tc_tile_q5_K {
     uint2    ql[32]; // 256 B
     uint16_t qh[32]; //  64 B: 4 nibbles packed across 2 bytes -> 1 __byte_perm unpack!
-    float2   dm[16]; // 128 B
+    half2    dm[16]; //  64 B: compact FP16 (dw, dm) -> -14.3% VRAM & BW!
 };
-static_assert(sizeof(s8tc_tile_q5_K) == 448, "s8tc_tile_q5_K size");
+static_assert(sizeof(s8tc_tile_q5_K) == 384, "s8tc_tile_q5_K size");
 
 struct alignas(16) s8tc_tile_q6_K {
     uint2    ql[32]; // 256 B: unsigned 0..15 nibbles
     uint32_t qh[32]; // 128 B: byte j holds [a0_j(0..1), a2_j(2..3), a1_j(4..5), a3_j(6..7)]
-    float2   sc[16]; // 128 B: exact FP32 (sc0, sc1) -> 512 B power-of-2 cache-aligned!
+    half2    sc[16]; //  64 B: compact FP16 (sc0, sc1) -> -12.5% VRAM & BW!
 };
-static_assert(sizeof(s8tc_tile_q6_K) == 512, "s8tc_tile_q6_K size");
+static_assert(sizeof(s8tc_tile_q6_K) == 448, "s8tc_tile_q6_K size");
 
 template<int GTYPE>
 __host__ __device__ constexpr size_t s8tc_tile_bytes() {
@@ -140,12 +140,12 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
         uint32_t q0 = rp0 ? (uint32_t)get_int_b4((reinterpret_cast<const block_iq4_xs*>(rp0) + kbx)->qs, sub8 * 4 + gth) : 0u;
         uint32_t q1 = rp1 ? (uint32_t)get_int_b4((reinterpret_cast<const block_iq4_xs*>(rp1) + kbx)->qs, sub8 * 4 + gth) : 0u;
         t->q[lane] = make_uint2(q0, q1);
-        if (gth == 0) { t->d[gid] = dw0; t->d[gid + 8] = dw1; }
+        if (gth == 0) { t->d[gid] = __float2half(dw0); t->d[gid + 8] = __float2half(dw1); }
     } else if constexpr (GTYPE == GGML_TYPE_Q4_K) {
         auto* t = reinterpret_cast<s8tc_tile_q4_K*>(dst_tiles) + wid;
         t->q[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                 (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
-        if (gth == 0) { t->dm[gid] = make_float2(dw0, dm0); t->dm[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) { t->dm[gid] = __floats2half2_rn(dw0, dm0); t->dm[gid + 8] = __floats2half2_rn(dw1, dm1); }
     } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
         auto* t = reinterpret_cast<s8tc_tile_q5_K*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
             qh |= (uint16_t)(nib << (j * 4));
         }
         t->qh[lane] = qh;
-        if (gth == 0) { t->dm[gid] = make_float2(dw0, dm0); t->dm[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) { t->dm[gid] = __floats2half2_rn(dw0, dm0); t->dm[gid + 8] = __floats2half2_rn(dw1, dm1); }
     } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
         auto* t = reinterpret_cast<s8tc_tile_q6_K*>(dst_tiles) + wid;
         uint32_t u0 = (uint32_t)__vadd4((int)a0, 0x20202020);
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
                     | (((u1 >> 4) & 0x03030303u) << 4)
                     | (((u3 >> 4) & 0x03030303u) << 6);
         t->qh[lane] = qh;
-        if (gth == 0) { t->sc[gid] = make_float2(dw0, dm0); t->sc[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) { t->sc[gid] = __floats2half2_rn(dw0, dm0); t->sc[gid + 8] = __floats2half2_rn(dw1, dm1); }
     }
 }
 
@@ -281,14 +281,14 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         int2 v1 = get_int_from_table_16((int)q.y);
         a0 = (uint32_t)v0.x; a2 = (uint32_t)v0.y;
         a1 = (uint32_t)v1.x; a3 = (uint32_t)v1.y;
-        dw0 = t->d[gid]; dw1 = t->d[gid + 8];
+        dw0 = __half2float(t->d[gid]); dw1 = __half2float(t->d[gid + 8]);
         dm0 = dm1 = 0.0f;
     } else if constexpr (GTYPE == GGML_TYPE_Q4_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q4_K*>(tile_ptr);
         uint2 q = t->q[lane];
         a0 = (q.x >> 0) & 0x0F0F0F0Fu; a2 = (q.x >> 4) & 0x0F0F0F0Fu;
         a1 = (q.y >> 0) & 0x0F0F0F0Fu; a3 = (q.y >> 4) & 0x0F0F0F0Fu;
-        float2 f0 = t->dm[gid], f1 = t->dm[gid + 8];
+        float2 f0 = __half22float2(t->dm[gid]), f1 = __half22float2(t->dm[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q5_K*>(tile_ptr);
@@ -299,7 +299,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         a2 = ((ql.x >> 4) & 0x0F0F0F0Fu) | ((q32 << 3) & 0x10101010u);
         a1 = ((ql.y >> 0) & 0x0F0F0F0Fu) | ((q32 << 2) & 0x10101010u);
         a3 = ((ql.y >> 4) & 0x0F0F0F0Fu) | ((q32 << 1) & 0x10101010u);
-        float2 f0 = t->dm[gid], f1 = t->dm[gid + 8];
+        float2 f0 = __half22float2(t->dm[gid]), f1 = __half22float2(t->dm[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q6_K*>(tile_ptr);
@@ -309,7 +309,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         a2 = (uint32_t)__vsub4((int)(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u)), 0x20202020);
         a1 = (uint32_t)__vsub4((int)(((ql.y >> 0) & 0x0F0F0F0Fu) | ((qh >> 0) & 0x30303030u)), 0x20202020);
         a3 = (uint32_t)__vsub4((int)(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u)), 0x20202020);
-        float2 f0 = t->sc[gid], f1 = t->sc[gid + 8];
+        float2 f0 = __half22float2(t->sc[gid]), f1 = __half22float2(t->sc[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     }
 }
@@ -555,6 +555,100 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
             if (r1 < N && lt0 < loc_B) yb[(size_t)t0 * N + r1] = __float2bfloat16(acc[bt][2]);
             if (r1 < N && lt1 < loc_B) yb[(size_t)t1 * N + r1] = __float2bfloat16(acc[bt][3]);
         }
+    }
+}
+
+// Exp 2.3: Fused HC Up ([8192, 256] s8tc_packed) + 4-Stream Mix Finalize + inline Q8_1 [B, 64]
+// Eliminates d_hc_up[B, 8192] global R/W and 80 launches of k_hc_mix_finalize_q8!
+// Grid: (64 /*2048/32*/, ceil(B / (BT*8))), Block: (256 = 8 warps = 4 streams x 2 tiles of 16 dims)
+template<int GTYPE, int BT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
+    const uint8_t* __restrict__ W_tiles,      // [512, 8] tiles of GTYPE
+    const block_q8_1* __restrict__ X_q8,      // [B, 8] (K=256)
+    const __nv_bfloat16* __restrict__ normed, // [B, 8192]
+    __nv_bfloat16* __restrict__ mixed_out,    // [B, 2048]
+    block_q8_1* __restrict__ mixed_q8,        // [B, 64] (optional)
+    int active_B
+) {
+    int blk32 = blockIdx.x; // 0..63 -> 32 contiguous dims [blk32*32 .. blk32*32+31]
+    int b_off = blockIdx.y * (BT * 8);
+    if (b_off >= active_B) return;
+    int loc_B = min(BT * 8, active_B - b_off);
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int s = wid >> 1;   // stream 0..3
+    int sub = wid & 1;  // 0: dims 0..15, 1: dims 16..31
+    int d_base = blk32 * 32;
+    int tile_idx = s * 128 + blk32 * 2 + sub;
+
+    __shared__ block_q8_1 s_x[BT * 8][8];
+    int total_x = loc_B * 8;
+    for (int i = threadIdx.x; i < total_x; i += 256) {
+        int lt = i >> 3, kb = i & 7;
+        s_x[lt][kb] = X_q8[(size_t)(b_off + lt) * 8 + kb];
+    }
+    __syncthreads();
+
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * 8 * TB;
+
+    float acc[BT][4];
+    #pragma unroll
+    for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+
+    #pragma unroll
+    for (int blk = 0; blk < 8; ++blk) {
+        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, &s_x[0][0], 8, blk, loc_B, lane, gid, gth, acc);
+    }
+
+    // Store BF16 up outputs in SMEM (2.1 KB, half SMEM!) so warp `wid` reads `normed` with
+    // 100% coalesced 64B warp transactions and executes exact s=0..3 fmaf matching k_hc_mix_finalize_q8!
+    __shared__ __nv_bfloat16 s_up[4][8][33];
+    int d0 = sub * 16 + gid;
+    int d1 = d0 + 8;
+    int lt_t0 = 2 * gth + 0;
+    int lt_t1 = 2 * gth + 1;
+
+    #pragma unroll
+    for (int bt = 0; bt < BT; ++bt) {
+        int bt_b = bt * 8;
+        if (bt_b + lt_t0 < loc_B) {
+            s_up[s][lt_t0][d0] = __float2bfloat16(acc[bt][0]);
+            s_up[s][lt_t0][d1] = __float2bfloat16(acc[bt][2]);
+        }
+        if (bt_b + lt_t1 < loc_B) {
+            s_up[s][lt_t1][d0] = __float2bfloat16(acc[bt][1]);
+            s_up[s][lt_t1][d1] = __float2bfloat16(acc[bt][3]);
+        }
+        __syncthreads();
+
+        if (bt_b + wid < loc_B) {
+            int gt = b_off + bt_b + wid;
+            const __nv_bfloat16* nb = normed + (size_t)gt * HC_DIM + (size_t)d_base + lane;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                float u = __bfloat162float(s_up[st][wid][lane]);
+                float n = __bfloat162float(nb[(size_t)st * HIDDEN_SIZE]);
+                sum = fmaf(sigmoid_f32(u), n, sum);
+            }
+            __nv_bfloat16 y_bf = __float2bfloat16(sum * 0.25f);
+            mixed_out[(size_t)gt * HIDDEN_SIZE + d_base + lane] = y_bf;
+            if (mixed_q8 != nullptr) {
+                float yf = __bfloat162float(y_bf);
+                float amax = warp_reduce_max(fabsf(yf));
+                float d = amax * (1.0f / 127.0f);
+                float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = max(-127, min(127, __float2int_rn(yf * inv_d)));
+                int sum_q = q;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+                block_q8_1* dst = mixed_q8 + (size_t)gt * 64 + blk32;
+                dst->qs[lane] = (int8_t)q;
+                if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+            }
+        }
+        if (bt + 1 < BT) __syncthreads();
     }
 }
 
@@ -1125,6 +1219,108 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
         }
         if (chunk + 4 < cnt) __syncthreads();
+    }
+}
+
+// Exp 2.4: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
+// Grid: (max_exp_grid, 128 /*2048/16*/), Block: (256 -> 16 rows/block, 16 lanes/row)
+template<int DN_TYPE>
+__global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const int* __restrict__ sorted_slot,
+    const float* __restrict__ topk_w,         // [B, 8]
+    const block_q8_1* __restrict__ inter_q8,  // [B * 8, 16]
+    float* __restrict__ moe_part8,            // [B, 8, 2048]
+    size_t dn_row_bytes, size_t dn_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    int local_row = threadIdx.x >> 4; // 0..15
+    int lane      = threadIdx.x & 15; // 0..15
+    int row       = blockIdx.y * 16 + local_row;
+    const uint8_t* dp = (row < HIDDEN_SIZE) ? (exp_ptrs[exp_id] + dn_off + (size_t)row * dn_row_bytes) : nullptr;
+    int sub8 = lane & 7;
+    int kbx  = lane >> 3;
+
+    __shared__ block_q8_1 s_inter[8][16]; // 4.6 KB
+    __shared__ int   s_tok[8];
+    __shared__ int   s_slot[8];
+    __shared__ float s_w[8];
+
+    for (int chunk = 0; chunk < cnt; chunk += 8) {
+        int m = min(8, cnt - chunk);
+        if (threadIdx.x < m * 16) {
+            int t = threadIdx.x >> 4, b = threadIdx.x & 15;
+            s_inter[t][b] = inter_q8[(size_t)(start + chunk + t) * 16 + b];
+        }
+        if (threadIdx.x < m) {
+            int pos = start + chunk + threadIdx.x;
+            int tok = sorted_tok[pos], slot = sorted_slot[pos];
+            s_tok[threadIdx.x]  = tok;
+            s_slot[threadIdx.x] = slot;
+            s_w[threadIdx.x]    = topk_w[(size_t)tok * TOP_K + slot];
+        }
+        __syncthreads();
+
+        if (dp != nullptr) {
+            if (m == 1) {
+                float acc[1] = {0.0f};
+                dot256_sub8_typed<DN_TYPE, 1>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                float s = acc[0];
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                if (lane == 0) moe_part8[((size_t)s_tok[0] * TOP_K + s_slot[0]) * HIDDEN_SIZE + row] = s * s_w[0];
+            } else if (m == 2) {
+                float acc[2] = {0.0f, 0.0f};
+                dot256_sub8_typed<DN_TYPE, 2>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    float s = acc[t];
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    if (lane == 0) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                }
+            } else if (m <= 4) {
+                float acc[4] = {0,0,0,0};
+                dot256_sub8_typed<DN_TYPE, 4>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    float s = acc[t];
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                }
+            } else {
+                float acc[8] = {0,0,0,0,0,0,0,0};
+                dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float s = acc[t];
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                }
+            }
+        }
+        if (chunk + 8 < cnt) __syncthreads();
     }
 }
 

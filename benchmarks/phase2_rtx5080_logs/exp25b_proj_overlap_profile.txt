@@ -1,0 +1,52 @@
+GPU: NVIDIA GeForce RTX 5080 (sm_120, 84 SMs, 15.89 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+Loaded dense weights (0.11 GiB raw + 1.55 GiB s8tc_packed) in 0.45s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) via zero-copy UVA mmap in 0.00s
+ElasticKV enabled: kv=INT8 virtual_ceiling=32768 max_capacity=32768 tok | budgets: VRAM=128 MiB, RAM=16132 MiB, SSD=0 MiB
+Experts resident: 10240/10240 (100.0% VRAM = 11.61 GiB, UVA RAM = 0.00 GiB, profile=yes) loaded in 2.84s
+Ready! max_seq=32768 [dynamic] (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 15.65 / 15.89 GiB (0.25 GiB free)
+HybridPrefixCache initialized: 4 slots x 73.0 MiB = 291.8 MiB pinned RAM
+CUDA Graphs captured (T=1..16 dense+sparse, pf_chunk=512, commit[1..8], Commit+DF2 overlapped, df_vocab=248320)!
+  [PROFILE] T=1 dense (graph)     : 5.924 ms
+  [PROFILE] T=8 verify (graph)    : 8.273 ms
+  [PROFILE] T=16 verify (graph)   : 11.644 ms
+  [PROFILE] DFlash2 draft (graph) : 1.484 ms
+  [PROFILE] DF+Verify (graph)     : 10.943 ms
+  [PROFILE] commit(acc=5, graph)  : 0.526 ms
+  [PROFILE] Commit+DF(acc=5)      : 1.758 ms
+  [BREAKDOWN B=1] sum=14.476 ms (avg of 10 iters)
+    Embed+InitNorm     :   0.020 ms (  0.1%)
+    PLE Lookup (UVA)   :   0.016 ms (  0.1%)
+    PLE Body (L1)      :   0.091 ms (  0.6%)
+    HC (80x)           :   3.659 ms ( 25.3%)
+    GDN Proj (30x)     :   2.461 ms ( 17.0%)
+    GDN Core (30x)     :   0.856 ms (  5.9%)
+    QSA Proj (10x)     :   1.109 ms (  7.7%)
+    QSA Attn (10x)     :   0.384 ms (  2.7%)
+    Shared (40x)       :   2.546 ms ( 17.6%)
+    MoE Route (40x)    :   1.064 ms (  7.4%)
+    MoE GU (40x)       :   0.939 ms (  6.5%)
+    MoE Down (40x)     :   0.744 ms (  5.1%)
+    Output HC          :   0.101 ms (  0.7%)
+    LM Head (1x)       :   0.487 ms (  3.4%)
+  [BREAKDOWN B=8] sum=17.718 ms (avg of 10 iters)
+    Embed+InitNorm     :   0.015 ms (  0.1%)
+    PLE Lookup (UVA)   :   0.015 ms (  0.1%)
+    PLE Body (L1)      :   0.087 ms (  0.5%)
+    HC (80x)           :   2.774 ms ( 15.7%)
+    GDN Proj (30x)     :   2.966 ms ( 16.7%)
+    GDN Core (30x)     :   1.407 ms (  7.9%)
+    QSA Proj (10x)     :   1.184 ms (  6.7%)
+    QSA Attn (10x)     :   0.354 ms (  2.0%)
+    Shared (40x)       :   2.440 ms ( 13.8%)
+    MoE Route (40x)    :   1.280 ms (  7.2%)
+    MoE GU (40x)       :   2.868 ms ( 16.2%)
+    MoE Down (40x)     :   1.613 ms (  9.1%)
+    Output HC          :   0.101 ms (  0.6%)
+    LM Head (1x)       :   0.615 ms (  3.5%)
+=== PROMPT_IDX 0 (9 tokens) ===
+[NOSPEC]  4 tokens | 178.9 tok/s | prefill=573.6 tok/s (ttft=0.016s) | first 16 ids: 220 16 16 16
+ALL_NOSPEC_IDS:220,16,16,16
+KV 12 10 0 0 0 0 0 0 33.3 0.0 0.0 32768
+
