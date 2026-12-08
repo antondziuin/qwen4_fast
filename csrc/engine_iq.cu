@@ -303,7 +303,11 @@ static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t&
 // ============================================================================
 struct Qwen4IQEngine {
     cudaStream_t stream = nullptr;
+    cudaStream_t stream_aux = nullptr;
+    cudaEvent_t ev_ple_fork = nullptr, ev_ple_join = nullptr;
+    cudaEvent_t ev_aux_fork = nullptr, ev_aux_join = nullptr;
     cublasHandle_t cublas_h = nullptr;
+    bool ple_async = true;
     void* d_cublas_ws = nullptr;
     int max_seq = 65536;
     int max_groups = 16384;
@@ -336,6 +340,11 @@ struct Qwen4IQEngine {
             cudaFreeHost(h_topk_stage);
             h_topk_stage = nullptr;
         }
+        if (ev_ple_fork) cudaEventDestroy(ev_ple_fork);
+        if (ev_ple_join) cudaEventDestroy(ev_ple_join);
+        if (ev_aux_fork) cudaEventDestroy(ev_aux_fork);
+        if (ev_aux_join) cudaEventDestroy(ev_aux_join);
+        if (stream_aux)  cudaStreamDestroy(stream_aux);
     }
 
     int effective_max_seq() const {
@@ -744,6 +753,11 @@ struct Qwen4IQEngine {
         float cvec_scale
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ple_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ple_join, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_aux_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_aux_join, cudaEventDisableTiming));
         CUBLAS_CHECK(cublasCreate(&cublas_h));
         CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
         CUDA_CHECK(cudaMalloc(&d_cublas_ws, 4ULL << 20));
@@ -1589,6 +1603,16 @@ struct Qwen4IQEngine {
         bool need_dense_q8 = exact_path;
 
         // 1. Embed + widen to 4 streams [B, 8192]
+        // Exp 2: Launch Layer-1 PLE UVA lookup asynchronously on stream_aux BEFORE Layer 0!
+        // k_ple_iq4_nl_lookup depends only on d_tok_ids & d_ple_prev and writes dedicated d_ple_emb.
+        bool do_ple_async = (!DO_PROF && ple_async);
+        if (do_ple_async) {
+            CUDA_CHECK(cudaEventRecord(ev_ple_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_ple_fork, 0));
+            k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream_aux>>>(
+                d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
+            CUDA_CHECK(cudaEventRecord(ev_ple_join, stream_aux));
+        }
         prof_tic();
         k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
         // Initial grouped RMSNorm for Layer 0 attn HC
@@ -1624,10 +1648,14 @@ struct Qwen4IQEngine {
 
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
-                prof_tic();
-                k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
-                    d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
-                prof_toc(StageProfiler::S_PLE_LOOKUP);
+                if (do_ple_async) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_ple_join, 0));
+                } else {
+                    prof_tic();
+                    k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
+                        d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb);
+                    prof_toc(StageProfiler::S_PLE_LOOKUP);
+                }
                 prof_tic();
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
@@ -2701,6 +2729,7 @@ int main(int argc, char** argv) {
     int  kv_ssd_mb   = 0;
     bool kv_trim_idle = false;
     int  prefix_cache_slots = 4;
+    bool ple_async = true;
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool profile_bd   = false;
@@ -2730,6 +2759,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-trim-idle")    kv_trim_idle = true;
         else if (a == "--prefix-cache-slots") prefix_cache_slots = std::stoi(next());
         else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
+        else if (a == "--no-ple-async")    ple_async = false;
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
@@ -2763,6 +2793,7 @@ int main(int argc, char** argv) {
     eng.kv_ssd_mb      = kv_ssd_mb;
     eng.kv_trim_idle   = kv_trim_idle;
     eng.prefix_cache_slots = prefix_cache_slots;
+    eng.ple_async      = ple_async;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
