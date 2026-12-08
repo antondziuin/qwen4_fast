@@ -2356,7 +2356,7 @@ struct Qwen4IQEngine {
         uint64_t tot = 0; for (auto c : h) tot += c;
         printf("Dumped measured expert profile (%s, total routing hits=%llu)\n", path.c_str(), (unsigned long long)tot);
     }
-    void profile_step_latency() {
+    void profile_step_latency(int p0 = 64) {
         auto bench = [&](const char* name, auto fn, int iters) {
             for (int i = 0; i < 3; ++i) fn();
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2368,33 +2368,41 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaEventSynchronize(e1));
             float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
             CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
-            printf("  [PROFILE] %-22s: %.3f ms\n", name, ms / iters);
+            printf("  [PROFILE pos=%d] %-22s: %.3f ms\n", p0, name, ms / iters);
         };
-        int p0 = 64;
-        if (dynamic_ctx) ensure_dynamic_ctx(p0 + max_verify_T, p0);
+        bool sp = (p0 + max_verify_T > 2051);
+        if (dynamic_ctx) {
+            for (int cur = 0; cur < p0; cur += 256) {
+                ensure_dynamic_ctx(std::min(p0, cur + 256), cur);
+            }
+            ensure_dynamic_ctx(p0 + max_verify_T, p0);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
-        bench("T=1 dense (graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t1_dense, stream)); }, 30);
-        bench("T=8 verify (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream)); }, 20);
-        if (graph_t16_dense) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15);
-        if (graph_t32_dense) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10);
-        if (graph_t64_dense) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10);
-        if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
+        int df_p = std::min(p0, DF_SLIDING_WIN - 8);
+        CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_p, sizeof(int), cudaMemcpyHostToDevice, stream));
+        bench(sp ? "T=1 sparse (graph)" : "T=1 dense (graph)",
+              [&]() { CUDA_CHECK(cudaGraphLaunch(sp ? graph_t1_sparse : graph_t1_dense, stream)); }, 30);
+        bench(sp ? "T=8 sparse (graph)" : "T=8 verify (graph)",
+              [&]() { CUDA_CHECK(cudaGraphLaunch(sp ? graph_t8_sparse : graph_t8_dense, stream)); }, 20);
+        if (graph_t16_dense && !sp) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15);
+        if (graph_t32_dense && !sp) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10);
+        if (graph_t64_dense && !sp) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10);
+        if (graph_t128_dense && !sp) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
         if (has_dflash) {
             bench("DFlash2 draft (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream)); }, 50);
             bench("DF+Verify (graph)",     [&]() {
                 CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
-                CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream));
+                CUDA_CHECK(cudaGraphLaunch(sp ? graph_t8_sparse : graph_t8_dense, stream));
             }, 20);
             bench("commit(acc=5, graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit[4], stream)); }, 30);
-            int p_cm = 59;
+            int p_cm = std::max(0, p0 - 5);
             CUDA_CHECK(cudaMemcpyAsync(d_pos_commit, &p_cm, sizeof(int), cudaMemcpyHostToDevice, stream));
             bench("Commit+DF(acc=5)",      [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit_draft[4], stream)); }, 30);
         }
         reset_state();
     }
 
-    void profile_breakdown() {
+    void profile_breakdown(int p0 = 64) {
         StageProfiler sp;
         sp.init();
         prof_ptr = &sp;
@@ -2404,22 +2412,27 @@ struct Qwen4IQEngine {
             "Shared (40x)", "MoE Route (40x)", "MoE GU (40x)", "MoE Down (40x)",
             "Output HC", "LM Head (1x)"
         };
-        int p0 = 64;
+        bool use_sp = (p0 + 8 > 2051);
         int64_t toks[8] = {9707, 1879, 315, 279, 198, 220, 458, 1283};
-        if (dynamic_ctx) ensure_dynamic_ctx(p0 + 8, p0);
+        if (dynamic_ctx) {
+            for (int cur = 0; cur < p0; cur += 256) {
+                ensure_dynamic_ctx(std::min(p0, cur + 256), cur);
+            }
+            ensure_dynamic_ctx(p0 + 8, p0);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, toks, sizeof(toks), cudaMemcpyHostToDevice, stream));
 
         auto run_case = [&](const char* label, int B, bool is_verify, int iters) {
-            for (int w = 0; w < 2; ++w) forward_target_body<false>(B, is_verify, false, d_pos, 0, true);
+            for (int w = 0; w < 2; ++w) forward_target_body<false>(B, is_verify, use_sp, d_pos, 0, true);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             sp.reset();
             for (int i = 0; i < iters; ++i) {
-                forward_target_body<true>(B, is_verify, false, d_pos, 0, true);
+                forward_target_body<true>(B, is_verify, use_sp, d_pos, 0, true);
             }
             double sum = 0.0;
             for (int s = 0; s < StageProfiler::S_COUNT; ++s) sum += sp.ms[s] / iters;
-            printf("  [BREAKDOWN %s] sum=%.3f ms (avg of %d iters)\n", label, sum, iters);
+            printf("  [BREAKDOWN %s pos=%d%s] sum=%.3f ms (avg of %d iters)\n", label, p0, use_sp ? " SPARSE" : "", sum, iters);
             for (int s = 0; s < StageProfiler::S_COUNT; ++s) {
                 double avg = sp.ms[s] / iters;
                 printf("    %-18s : %7.3f ms (%5.1f%%)\n", names[s], avg, (sum > 0.0) ? (100.0 * avg / sum) : 0.0);
@@ -3151,6 +3164,7 @@ int main(int argc, char** argv) {
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool profile_bd   = false;
+    int  profile_pos  = 64;
     bool no_wy = false;
     bool serve_stdin = false;
 
@@ -3167,6 +3181,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-expert-profile") dump_prof = next();
         else if (a == "--profile-step")    profile_step = true;
         else if (a == "--profile-breakdown") profile_bd = true;
+        else if (a == "--profile-pos")     profile_pos  = std::stoi(next());
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--dynamic-ctx")     dynamic_ctx  = true;
@@ -3246,8 +3261,8 @@ int main(int argc, char** argv) {
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
-    if (profile_step) eng.profile_step_latency();
-    if (profile_bd)   eng.profile_breakdown();
+    if (profile_step) eng.profile_step_latency(profile_pos);
+    if (profile_bd)   eng.profile_breakdown(profile_pos);
 
     auto stop_ids = parse_i64_csv(stop_str);
 
