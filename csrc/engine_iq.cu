@@ -316,6 +316,7 @@ struct Qwen4IQEngine {
     bool  proj_overlap        = true; // overlap GDN ba & QSA k/v/idx_qk on stream_aux (Exp 2.5b)
     float df_tree_thresh2     = 2.0f; // Phase 3A: adaptive T=8 2-branch tree when margin0 < thresh2 (0=off)
     float df_tree_thresh3     = 0.8f; // Phase 3A: adaptive T=8 3-branch tree when margin0 < thresh3 (0=off)
+    bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -1896,13 +1897,23 @@ struct Qwen4IQEngine {
                         d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
                         d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
                 } else {
-                    k_gdn_conv1d_silu_fast_iq<<<64, 128, 0, stream>>>(
-                        d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
-                        is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg);
-                    if (is_verify) {
-                        CUDA_CHECK(cudaMemcpyAsync(d_gdn_qkvz_save[gi], d_gdn_qkvz, (size_t)B * 12288 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                        if (!do_gdn_ov) {
+                    if (gdn_v2) {
+                        k_gdn_conv1d_silu_fast_iq<<<128, 64, 0, stream>>>(
+                            d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
+                            is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg,
+                            is_verify ? d_gdn_qkvz_save[gi] : nullptr);
+                        if (is_verify && !do_gdn_ov) {
                             CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        }
+                    } else {
+                        k_gdn_conv1d_silu_fast_iq<<<64, 128, 0, stream>>>(
+                            d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
+                            is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg);
+                        if (is_verify) {
+                            CUDA_CHECK(cudaMemcpyAsync(d_gdn_qkvz_save[gi], d_gdn_qkvz, (size_t)B * 12288 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+                            if (!do_gdn_ov) {
+                                CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                            }
                         }
                     }
                     if (do_gdn_ov) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
@@ -1916,6 +1927,18 @@ struct Qwen4IQEngine {
                         k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
                             d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
                             d_gdn_state[gi], nullptr, d_gdn_core, B, C_pad, n_ch);
+                    } else if (gdn_v2) {
+                        if (tree_arg != nullptr) {
+                            k_gdn_recurrence_v2_iq<true><<<dim3(32, 8), 256, 0, stream>>>(
+                                d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi],
+                                d_gdn_core, B, tree_arg);
+                        } else {
+                            k_gdn_recurrence_v2_iq<false><<<dim3(32, 8), 256, 0, stream>>>(
+                                d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi],
+                                d_gdn_core, B, nullptr);
+                        }
                     } else {
                         // Wave 2: Read-only GDN verify (state_out=nullptr) eliminates 120 MB/step global writes + 60 MiB VRAM!
                         k_gdn_recurrence_iq<<<dim3(32, 16), 128, 0, stream>>>(
@@ -2672,9 +2695,15 @@ struct Qwen4IQEngine {
         } else {
             for (int gi = 0; gi < 30; ++gi) {
                 int l = gi + gi / 3; // map 0..29 -> non-QSA layer index!
-                k_gdn_recurrence_iq<<<dim3(32, 16), 128, 0, s>>>(
-                    d_gdn_qkvz_save[gi], d_gdn_ba_save[gi], layers[l].gdn_neg_A, layers[l].gdn_dt_bias,
-                    d_gdn_state[gi], d_gdn_state[gi], nullptr, nullptr, n_acc);
+                if (gdn_v2) {
+                    k_gdn_recurrence_v2_iq<false><<<dim3(32, 8), 256, 0, s>>>(
+                        d_gdn_qkvz_save[gi], d_gdn_ba_save[gi], layers[l].gdn_neg_A, layers[l].gdn_dt_bias,
+                        d_gdn_state[gi], d_gdn_state[gi], nullptr, n_acc, nullptr);
+                } else {
+                    k_gdn_recurrence_iq<<<dim3(32, 16), 128, 0, s>>>(
+                        d_gdn_qkvz_save[gi], d_gdn_ba_save[gi], layers[l].gdn_neg_A, layers[l].gdn_dt_bias,
+                        d_gdn_state[gi], d_gdn_state[gi], nullptr, nullptr, n_acc);
+                }
             }
         }
         k_gdn_conv_commit_all30_any_iq<<<dim3(32, 30), 256, 0, s>>>(d_gdn_conv_ptrs, d_gdn_preconv_ptrs, n_acc);
@@ -3078,6 +3107,7 @@ int main(int argc, char** argv) {
     bool  proj_overlap        = true; // overlap GDN ba & QSA k/v/idx_qk on stream_aux (Exp 2.5b)
     float df_tree_thresh2     = 2.0f; // Phase 3A: adaptive T=8 2-branch tree when margin0 < thresh2 (0=off)
     float df_tree_thresh3     = 0.8f; // Phase 3A: adaptive T=8 3-branch tree when margin0 < thresh3 (0=off)
+    bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3126,6 +3156,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-df-tree")        { df_tree_thresh2 = 0.0f; df_tree_thresh3 = 0.0f; }
         else if (a == "--df-tree-thresh")    df_tree_thresh2 = std::stof(next());
         else if (a == "--df-tree-thresh3")   df_tree_thresh3 = std::stof(next());
+        else if (a == "--no-gdn-v2")         gdn_v2 = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3170,6 +3201,7 @@ int main(int argc, char** argv) {
     eng.proj_overlap   = proj_overlap;
     eng.df_tree_thresh2 = df_tree_thresh2;
     eng.df_tree_thresh3 = df_tree_thresh3;
+    eng.gdn_v2          = gdn_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);

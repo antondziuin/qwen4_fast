@@ -3409,6 +3409,138 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     }
 }
 
+// Phase 3B (Exp 3.2): 256-Thread Double-Buffered 1-Barrier GDN Recurrence v2
+// Grid: (32, 8) = 256 blocks (3.05 waves on 84 SMs), Block: (256 -> 16 rows/block, S[8] regs/thread)
+// Halves redundant q/k/beta/decay loads & math (16x->8x), loads q & k in parallel across 8 warps,
+// double-buffers SMEM for 1 barrier/token, and templates MAYBE_TREE to avoid S0[8] register bloat!
+template<bool MAYBE_TREE>
+__global__ void __launch_bounds__(256) k_gdn_recurrence_v2_iq(
+    const __nv_bfloat16* __restrict__ qkvz,  // [B, 12288] (0..8191 post-conv QKV)
+    const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
+    const float* __restrict__ ssm_a,         // [32] F32 (-exp(A_log))
+    const float* __restrict__ dt_bias,       // [32] F32
+    const float* __restrict__ state_in,      // [32, V=128, K=128] F32
+    float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
+    __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during commit replay!)
+    int B,
+    const TreeMeta* __restrict__ tree = nullptr
+) {
+    const int vh      = blockIdx.x;
+    const int vtile   = blockIdx.y; // 0..7
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;   // 0..15
+    const int k_lane  = tid & 15;   // 0..15 -> 8 k-elems each
+    const int v_idx   = vtile * 16 + v_local;
+    const int k0      = k_lane * 8;
+
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+    const float4* s_in_p = reinterpret_cast<const float4*>(state_in + s_off);
+    float S[8];
+    {
+        float4 f0 = s_in_p[0], f1 = s_in_p[1];
+        S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
+        S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    }
+    float S0[MAYBE_TREE ? 8 : 1];
+
+    const float nA  = ssm_a[vh];
+    const float dtb = dt_bias[vh];
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    const bool is_tree = MAYBE_TREE && (tree != nullptr && tree->is_tree != 0);
+
+    __shared__ float s_q[2][128], s_k[2][128], s_v[2][16], smem_q[2][4], smem_k[2][4];
+    __shared__ float s_bd[2][2]; // [buf][0]=beta_t, [buf][1]=decay_t
+
+    for (int b = 0; b < B; ++b) {
+        const int buf = b & 1;
+        if constexpr (MAYBE_TREE) {
+            if (is_tree && b > 1 && tree->parent[b] == 0) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) S[j] = S0[j];
+            }
+        }
+        const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
+        if (tid < 128) {
+            float qv = __bfloat162float(row[kh * 128 + tid]);
+            s_q[buf][tid] = qv;
+            float qsq = warp_reduce_sum(qv * qv);
+            if ((tid & 31) == 0) smem_q[buf][tid >> 5] = qsq;
+            if (tid < 16) {
+                s_v[buf][tid] = __bfloat162float(row[4096 + vh * 128 + vtile * 16 + tid]);
+            }
+            if (tid == 0) {
+                float beta_t = sigmoid_f32(ba_raw[(size_t)b * 64 + vh]);
+                float a_in   = ba_raw[(size_t)b * 64 + 32 + vh] + dtb;
+                float sp     = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
+                s_bd[buf][0] = beta_t;
+                s_bd[buf][1] = __expf(nA * sp);
+            }
+        } else {
+            int d = tid - 128;
+            float kv = __bfloat162float(row[2048 + kh * 128 + d]);
+            s_k[buf][d] = kv;
+            float ksq = warp_reduce_sum(kv * kv);
+            if ((d & 31) == 0) smem_k[buf][d >> 5] = ksq;
+        }
+        __syncthreads();
+
+        float q_inv = rsqrtf((smem_q[buf][0] + smem_q[buf][1]) + (smem_q[buf][2] + smem_q[buf][3]) + 1e-6f) * Q_SCALE;
+        float k_inv = rsqrtf((smem_k[buf][0] + smem_k[buf][1]) + (smem_k[buf][2] + smem_k[buf][3]) + 1e-6f);
+        float beta_t  = s_bd[buf][0];
+        float decay_t = s_bd[buf][1];
+
+        float kt[8], qt[8];
+        float4 kf0 = reinterpret_cast<const float4*>(s_k[buf] + k0)[0];
+        float4 kf1 = reinterpret_cast<const float4*>(s_k[buf] + k0)[1];
+        float4 qf0 = reinterpret_cast<const float4*>(s_q[buf] + k0)[0];
+        float4 qf1 = reinterpret_cast<const float4*>(s_q[buf] + k0)[1];
+        kt[0]=kf0.x*k_inv; kt[1]=kf0.y*k_inv; kt[2]=kf0.z*k_inv; kt[3]=kf0.w*k_inv;
+        kt[4]=kf1.x*k_inv; kt[5]=kf1.y*k_inv; kt[6]=kf1.z*k_inv; kt[7]=kf1.w*k_inv;
+        qt[0]=qf0.x*q_inv; qt[1]=qf0.y*q_inv; qt[2]=qf0.z*q_inv; qt[3]=qf0.w*q_inv;
+        qt[4]=qf1.x*q_inv; qt[5]=qf1.y*q_inv; qt[6]=qf1.z*q_inv; qt[7]=qf1.w*q_inv;
+
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] *= decay_t;
+            kv_mem = fmaf(S[j], kt[j], kv_mem);
+        }
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+
+        float delta_v = (s_v[buf][v_local] - kv_mem) * beta_t;
+        float out_v = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            S[j] = fmaf(kt[j], delta_v, S[j]);
+            out_v = fmaf(S[j], qt[j], out_v);
+        }
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+
+        if (k_lane == 0 && out_bf16 != nullptr) {
+            out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+        }
+        if constexpr (MAYBE_TREE) {
+            if (is_tree && b == 0) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) S0[j] = S[j];
+            }
+        }
+    }
+
+    if (state_out != nullptr) {
+        float4* s_out_p = reinterpret_cast<float4*>(state_out + s_off);
+        s_out_p[0] = make_float4(S[0], S[1], S[2], S[3]);
+        s_out_p[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+}
+
 // GDN Per-Head RMSNorm(direct) * SIGMOID(z) -> BF16 + inline Q8_1 [B, 128]!
 // Grid: (B, 32), Block: (128)
 __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
