@@ -1222,6 +1222,108 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
     }
 }
 
+// Exp 2.4: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
+// Grid: (max_exp_grid, 128 /*2048/16*/), Block: (256 -> 16 rows/block, 16 lanes/row)
+template<int DN_TYPE>
+__global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ active_exps,
+    const int* __restrict__ n_active_ptr,
+    const int* __restrict__ exp_offsets,
+    const int* __restrict__ sorted_tok,
+    const int* __restrict__ sorted_slot,
+    const float* __restrict__ topk_w,         // [B, 8]
+    const block_q8_1* __restrict__ inter_q8,  // [B * 8, 16]
+    float* __restrict__ moe_part8,            // [B, 8, 2048]
+    size_t dn_row_bytes, size_t dn_off
+) {
+    int act_idx = blockIdx.x;
+    if (act_idx >= n_active_ptr[0]) return;
+    int exp_id = active_exps[act_idx];
+    int start  = exp_offsets[exp_id];
+    int end    = exp_offsets[exp_id + 1];
+    int cnt    = end - start;
+    if (cnt <= 0) return;
+
+    int local_row = threadIdx.x >> 4; // 0..15
+    int lane      = threadIdx.x & 15; // 0..15
+    int row       = blockIdx.y * 16 + local_row;
+    const uint8_t* dp = (row < HIDDEN_SIZE) ? (exp_ptrs[exp_id] + dn_off + (size_t)row * dn_row_bytes) : nullptr;
+    int sub8 = lane & 7;
+    int kbx  = lane >> 3;
+
+    __shared__ block_q8_1 s_inter[8][16]; // 4.6 KB
+    __shared__ int   s_tok[8];
+    __shared__ int   s_slot[8];
+    __shared__ float s_w[8];
+
+    for (int chunk = 0; chunk < cnt; chunk += 8) {
+        int m = min(8, cnt - chunk);
+        if (threadIdx.x < m * 16) {
+            int t = threadIdx.x >> 4, b = threadIdx.x & 15;
+            s_inter[t][b] = inter_q8[(size_t)(start + chunk + t) * 16 + b];
+        }
+        if (threadIdx.x < m) {
+            int pos = start + chunk + threadIdx.x;
+            int tok = sorted_tok[pos], slot = sorted_slot[pos];
+            s_tok[threadIdx.x]  = tok;
+            s_slot[threadIdx.x] = slot;
+            s_w[threadIdx.x]    = topk_w[(size_t)tok * TOP_K + slot];
+        }
+        __syncthreads();
+
+        if (dp != nullptr) {
+            if (m == 1) {
+                float acc[1] = {0.0f};
+                dot256_sub8_typed<DN_TYPE, 1>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                float s = acc[0];
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                if (lane == 0) moe_part8[((size_t)s_tok[0] * TOP_K + s_slot[0]) * HIDDEN_SIZE + row] = s * s_w[0];
+            } else if (m == 2) {
+                float acc[2] = {0.0f, 0.0f};
+                dot256_sub8_typed<DN_TYPE, 2>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    float s = acc[t];
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    if (lane == 0) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                }
+            } else if (m <= 4) {
+                float acc[4] = {0,0,0,0};
+                dot256_sub8_typed<DN_TYPE, 4>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    float s = acc[t];
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                }
+            } else {
+                float acc[8] = {0,0,0,0,0,0,0,0};
+                dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float s = acc[t];
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                    if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                }
+            }
+        }
+        if (chunk + 8 < cnt) __syncthreads();
+    }
+}
+
 // 1-Read MoE[8] + Shared Gate Reducer -> BF16 d_block_out[B, 2048] (eliminates 4x redundant reads in HC combine!)
 // Grid: (B), Block: (256 -> 8 contiguous dims/thread!)
 __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(

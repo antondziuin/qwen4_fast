@@ -311,6 +311,7 @@ struct Qwen4IQEngine {
     int   hc_q4_mode          = 3;    // 0=off, 1=down_inj, 2=up, 3=all (Exp 2.2)
     bool  router_bf16_compact = true; // convert F32 moe.router -> BF16 (Exp 2.2)
     bool  hc_up_fuse          = true; // fuse HC Up + Mix Finalize + Q8_1 (Exp 2.3)
+    bool  moe_v2              = true; // 8-warp MoE GU v2 + SMEM-cached 16-row MoE Down v2 (Exp 2.4)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -2130,9 +2131,15 @@ struct Qwen4IQEngine {
                     // Exact __dp4a grouped MoE (100% 0-diff across T=1, 8, 16, 32, 64, 128!)
                     prof_tic();
                     if (B <= 16) {
-                        #define CALL_MOE_GU_GRP(GT) k_moe_gu_silu_q8_grouped<GT><<<dim3(max_exp_grid, 16), 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                        DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP);
-                        #undef CALL_MOE_GU_GRP
+                        if (moe_v2) {
+                            #define CALL_MOE_GU_GRP2(GT) k_moe_gu_silu_q8_grouped_v2<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                            DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP2);
+                            #undef CALL_MOE_GU_GRP2
+                        } else {
+                            #define CALL_MOE_GU_GRP(GT) k_moe_gu_silu_q8_grouped<GT><<<dim3(max_exp_grid, 16), 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                            DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_GRP);
+                            #undef CALL_MOE_GU_GRP
+                        }
                     } else {
                         #define CALL_MOE_GU_PF8(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
                         DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF8);
@@ -2140,9 +2147,15 @@ struct Qwen4IQEngine {
                     }
                     prof_toc(StageProfiler::S_MOE_GU);
                     prof_tic();
-                    #define CALL_MOE_DN_GRP(GT) k_moe_down_grouped<GT><<<dim3(max_exp_grid, 256), 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
-                    DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
-                    #undef CALL_MOE_DN_GRP
+                    if (moe_v2) {
+                        #define CALL_MOE_DN_GRP2(GT) k_moe_down_grouped_v2<GT><<<dim3(max_exp_grid, 128), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                        DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP2);
+                        #undef CALL_MOE_DN_GRP2
+                    } else {
+                        #define CALL_MOE_DN_GRP(GT) k_moe_down_grouped<GT><<<dim3(max_exp_grid, 256), 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                        DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
+                        #undef CALL_MOE_DN_GRP
+                    }
                     prof_toc(StageProfiler::S_MOE_DOWN);
                 } else {
                     // Wave 4.6 Prefill (B > 64): 64-Token Ping-Pong Work-Tile Direct-INT8-TC (ALL 6 I-quants incl. IQ1_M!)
@@ -2929,6 +2942,7 @@ int main(int argc, char** argv) {
     int   hc_q4_mode          = 3;    // 0=off, 1=down_inj, 2=up, 3=all (Exp 2.2)
     bool  router_bf16_compact = true; // convert F32 moe.router -> BF16 (Exp 2.2)
     bool  hc_up_fuse          = true; // fuse HC Up + Mix Finalize + Q8_1 (Exp 2.3)
+    bool  moe_v2              = true; // 8-warp MoE GU v2 + SMEM-cached 16-row MoE Down v2 (Exp 2.4)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -2971,6 +2985,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-router-bf16")  router_bf16_compact = false;
         else if (a == "--no-hc-fuse")      hc_up_fuse = false;
+        else if (a == "--no-moe-v2")       moe_v2 = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3010,6 +3025,7 @@ int main(int argc, char** argv) {
     eng.hc_q4_mode     = hc_q4_mode;
     eng.router_bf16_compact = router_bf16_compact;
     eng.hc_up_fuse     = hc_up_fuse;
+    eng.moe_v2         = moe_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
