@@ -318,6 +318,7 @@ struct Qwen4IQEngine {
     float df_tree_thresh3     = 0.8f; // Phase 3A: adaptive T=8 3-branch tree when margin0 < thresh3 (0=off)
     bool  df_tree_sparse      = true; // Phase 4A: enable adaptive T=8 tree past 2051 tokens (sparse 2K..1M!)
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
+    bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -1545,7 +1546,7 @@ struct Qwen4IQEngine {
             idx_batch = (max_groups <= 32768) ? 64 : 16;
         }
         CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
-        size_t max_part_slots = std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1);
+        size_t max_part_slots = std::max<size_t>({(size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1, (size_t)8 * 16 * 32});
 
         CUDA_CHECK(cudaMalloc(&d_topk_ids,      (size_t)C * 8 * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_topk_w,        (size_t)C * 8 * sizeof(float)));
@@ -2475,9 +2476,20 @@ struct Qwen4IQEngine {
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.aconv_base, d_df_c1, d_df_q8_2048, 0);
 
             matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
-            k_df_attn_q8<<<dim3(8, 16), 128, 0, stream>>>(
-                d_df_qkv, dl.q_norm, dl.k_norm, d_df_k_cache[l], d_df_v_cache[l], d_df_attn, ctx_len_ptr, ctx_len_imm);
-            k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
+            if (df_attn_tc) {
+                // Phase 4C (Exp 4.5): BF16-TC Shared-KV Split-KV Attention + Fused Q8_1 (reuses idle Group-C scratch -> 0 VRAM!)
+                k_df_qk_norm_rope_v2<<<dim3(8, 18), 128, 0, stream>>>(
+                    d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                k_df_attn_splitkv_bf16tc_iq<<<dim3(2, 32), 128, 0, stream>>>(
+                    d_q_rot, d_k_raw, d_df_qkv, d_df_k_cache[l], d_df_v_cache[l],
+                    d_part_O, d_part_m, d_part_l, ctx_len_ptr, ctx_len_imm);
+                k_df_attn_stage2_q8<<<dim3(8, 16), 128, 0, stream>>>(
+                    d_part_O, d_part_m, d_part_l, d_df_attn, d_df_q8_2048);
+            } else {
+                k_df_attn_q8<<<dim3(8, 16), 128, 0, stream>>>(
+                    d_df_qkv, dl.q_norm, dl.k_norm, d_df_k_cache[l], d_df_v_cache[l], d_df_attn, ctx_len_ptr, ctx_len_imm);
+                k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
+            }
             matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
 
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
@@ -3159,6 +3171,7 @@ int main(int argc, char** argv) {
     float df_tree_thresh3     = 0.8f; // Phase 3A: adaptive T=8 3-branch tree when margin0 < thresh3 (0=off)
     bool  df_tree_sparse      = true; // Phase 4A: enable adaptive T=8 tree past 2051 tokens (sparse 2K..1M!)
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
+    bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3211,6 +3224,7 @@ int main(int argc, char** argv) {
         else if (a == "--df-tree-thresh3")   df_tree_thresh3 = std::stof(next());
         else if (a == "--no-df-tree-sparse") df_tree_sparse = false;
         else if (a == "--no-gdn-v2")         gdn_v2 = false;
+        else if (a == "--no-df-attn-tc")     df_attn_tc = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3257,6 +3271,7 @@ int main(int argc, char** argv) {
     eng.df_tree_thresh3 = df_tree_thresh3;
     eng.df_tree_sparse  = df_tree_sparse;
     eng.gdn_v2          = gdn_v2;
+    eng.df_attn_tc      = df_attn_tc;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
