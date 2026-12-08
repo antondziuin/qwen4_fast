@@ -316,6 +316,7 @@ struct Qwen4IQEngine {
     bool  proj_overlap        = true; // overlap GDN ba & QSA k/v/idx_qk on stream_aux (Exp 2.5b)
     float df_tree_thresh2     = 2.0f; // Phase 3A: adaptive T=8 2-branch tree when margin0 < thresh2 (0=off)
     float df_tree_thresh3     = 0.8f; // Phase 3A: adaptive T=8 3-branch tree when margin0 < thresh3 (0=off)
+    bool  df_tree_sparse      = true; // Phase 4A: enable adaptive T=8 tree past 2051 tokens (sparse 2K..1M!)
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
@@ -539,6 +540,8 @@ struct Qwen4IQEngine {
     int64_t *d_df_top16_i = nullptr, *d_df_anchor = nullptr, *d_df_block = nullptr;
     TreeMeta *d_tree = nullptr, *h_tree_io = nullptr;
     int *d_df_allow_tree = nullptr;
+    int8_t* d_tree_idx_k = nullptr;  // Phase 4A: [8, 128] boundary Group-4 idx_k per tree node (1 KB!)
+    float*  d_tree_idx_sc = nullptr; // Phase 4A: [8] boundary Group-4 idx_k scale per tree node
 
     // CUDA Graphs (0 CPU launch overhead for T=1/8/16/32/64, DFlash2+Verify mega-graph, and commit[1..8]!)
     cudaGraphExec_t graph_t1_dense         = nullptr;
@@ -1702,6 +1705,10 @@ struct Qwen4IQEngine {
         memset(h_tree_io, 0, sizeof(TreeMeta));
         CUDA_CHECK(cudaMalloc(&d_df_allow_tree, sizeof(int)));
         CUDA_CHECK(cudaMemset(d_df_allow_tree, 0, sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_tree_idx_k, 8 * 128 * sizeof(int8_t)));
+        CUDA_CHECK(cudaMalloc(&d_tree_idx_sc, 8 * sizeof(float)));
+        CUDA_CHECK(cudaMemset(d_tree_idx_k, 0, 8 * 128 * sizeof(int8_t)));
+        CUDA_CHECK(cudaMemset(d_tree_idx_sc, 0, 8 * sizeof(float)));
     }
 
     void reset_state() {
@@ -1771,7 +1778,7 @@ struct Qwen4IQEngine {
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
-        const TreeMeta* tree_arg = (is_verify && B == 8 && !use_sparse) ? d_tree : nullptr;
+        const TreeMeta* tree_arg = (is_verify && B == 8) ? d_tree : nullptr;
 
         // 1. Embed + widen to 4 streams [B, 8192]
         // Exp 2: Launch Layer-1 PLE UVA lookup asynchronously on stream_aux BEFORE Layer 0!
@@ -1993,7 +2000,8 @@ struct Qwen4IQEngine {
                         d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
                         kv_mgr.kv_page_ptrs(qi), kv_mgr.idx_page_ptrs(qi),
                         is_verify ? d_idx_raw_save[qi] : nullptr,
-                        pos_ptr, pos_imm, kv_mode, tree_arg);
+                        pos_ptr, pos_imm, kv_mode, tree_arg,
+                        tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
                 } else {
                     k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
                         d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
@@ -2002,7 +2010,8 @@ struct Qwen4IQEngine {
                         d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
                         d_idx_k_grp[qi], d_idx_k_sc[qi],
                         is_verify ? d_idx_raw_save[qi] : nullptr,
-                        pos_ptr, pos_imm, kv_mode, tree_arg);
+                        pos_ptr, pos_imm, kv_mode, tree_arg,
+                        tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
                 }
                 if (!is_verify) {
                     k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
@@ -2027,13 +2036,18 @@ struct Qwen4IQEngine {
                         if (dynamic_ctx) {
                             k_qsa_idx_score_s8tc_paged<8><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, tree_arg);
                         } else {
                             k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, tree_arg);
                         }
-                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups);
+                        if (tree_arg != nullptr) {
+                            k_qsa_idx_score_tree_boundary<<<1, 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, d_tree_idx_k, d_tree_idx_sc,
+                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
+                        }
+                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
                     } else {
                         // Wave 4.5: Batched 64-query concurrent QSA indexer (27ms -> ~3ms at B=1024!)
                         for (int q0 = 0; q0 < B; q0 += idx_batch) {
@@ -2887,7 +2901,7 @@ struct Qwen4IQEngine {
             bool ssd_dp = dynamic_ctx && kv_mgr.has_any_ssd_pages();
             if (got_lookup) {
                 flush_pending_commit();
-                if (T == 8 && !sparse) {
+                if (T == 8) {
                     h_pos_io[3] = 0;
                     CUDA_CHECK(cudaMemcpyAsync(&d_tree->is_tree, &h_pos_io[3], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 }
@@ -2908,7 +2922,7 @@ struct Qwen4IQEngine {
                 T = 8;
                 h_anchor_io[0] = anchor;
                 h_pos_io[2]    = df_ctx_len;
-                h_pos_io[3]    = (!sparse && df_tree_thresh2 > 0.0f) ? 1 : 0;
+                h_pos_io[3]    = (df_tree_thresh2 > 0.0f && (!sparse || df_tree_sparse)) ? 1 : 0;
                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, h_anchor_io, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &h_pos_io[2], sizeof(int), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_df_allow_tree, &h_pos_io[3], sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -3130,6 +3144,7 @@ int main(int argc, char** argv) {
     bool  proj_overlap        = true; // overlap GDN ba & QSA k/v/idx_qk on stream_aux (Exp 2.5b)
     float df_tree_thresh2     = 2.0f; // Phase 3A: adaptive T=8 2-branch tree when margin0 < thresh2 (0=off)
     float df_tree_thresh3     = 0.8f; // Phase 3A: adaptive T=8 3-branch tree when margin0 < thresh3 (0=off)
+    bool  df_tree_sparse      = true; // Phase 4A: enable adaptive T=8 tree past 2051 tokens (sparse 2K..1M!)
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
@@ -3179,6 +3194,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-df-tree")        { df_tree_thresh2 = 0.0f; df_tree_thresh3 = 0.0f; }
         else if (a == "--df-tree-thresh")    df_tree_thresh2 = std::stof(next());
         else if (a == "--df-tree-thresh3")   df_tree_thresh3 = std::stof(next());
+        else if (a == "--no-df-tree-sparse") df_tree_sparse = false;
         else if (a == "--no-gdn-v2")         gdn_v2 = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
@@ -3224,6 +3240,7 @@ int main(int argc, char** argv) {
     eng.proj_overlap   = proj_overlap;
     eng.df_tree_thresh2 = df_tree_thresh2;
     eng.df_tree_thresh3 = df_tree_thresh3;
+    eng.df_tree_sparse  = df_tree_sparse;
     eng.gdn_v2          = gdn_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;

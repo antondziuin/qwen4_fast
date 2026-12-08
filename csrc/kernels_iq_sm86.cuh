@@ -1778,7 +1778,8 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
     const int8_t* __restrict__ idx_k_grp,    // [max_groups, 128] INT8
     const float* __restrict__ idx_k_grp_sc,  // [max_groups] FP32
     float* __restrict__ scores_out,          // [B_TOK, scores_stride]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int n_groups = (base_pos + active_B) >> 2;
@@ -1856,8 +1857,11 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
             if ((gid & 3) == 0) {
                 int tok0 = mt * 4 + (gid >> 2);
                 int tok1 = tok0 + 2;
-                int max_g0 = (base_pos + tok0 + 1) >> 2; // complete groups before tok0
-                int max_g1 = (base_pos + tok1 + 1) >> 2;
+                bool is_tree = (tree != nullptr && tree->is_tree != 0);
+                int d0 = (is_tree && tok0 < active_B) ? (int)tree->depth[tok0] : tok0;
+                int d1 = (is_tree && tok1 < active_B) ? (int)tree->depth[tok1] : tok1;
+                int max_g0 = (base_pos + d0 + 1) >> 2; // complete groups before tok0
+                int max_g1 = (base_pos + d1 + 1) >> 2;
                 if (tok0 < active_B) {
                     if (col0 < n_groups) scores_out[(size_t)tok0 * scores_stride + col0] = (col0 < max_g0) ? f0 : -1e30f;
                     if (col1 < n_groups) scores_out[(size_t)tok0 * scores_stride + col1] = (col1 < max_g0) ? f1 : -1e30f;
@@ -1878,7 +1882,8 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_paged(
     const float* __restrict__ idx_q_sc,           // [B_TOK, 4]
     uint8_t* const* __restrict__ idx_page_ptrs,   // [max_idx_pages] -> 1024 groups/page
     float* __restrict__ scores_out,               // [B_TOK, scores_stride]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int n_groups = (base_pos + active_B) >> 2;
@@ -1961,8 +1966,11 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_paged(
             if ((gid & 3) == 0) {
                 int tok0 = mt * 4 + (gid >> 2);
                 int tok1 = tok0 + 2;
-                int max_g0 = (base_pos + tok0 + 1) >> 2;
-                int max_g1 = (base_pos + tok1 + 1) >> 2;
+                bool is_tree = (tree != nullptr && tree->is_tree != 0);
+                int d0 = (is_tree && tok0 < active_B) ? (int)tree->depth[tok0] : tok0;
+                int d1 = (is_tree && tok1 < active_B) ? (int)tree->depth[tok1] : tok1;
+                int max_g0 = (base_pos + d0 + 1) >> 2;
+                int max_g1 = (base_pos + d1 + 1) >> 2;
                 if (tok0 < active_B) {
                     if (col0 < n_groups) scores_out[(size_t)tok0 * scores_stride + col0] = (col0 < max_g0) ? f0 : -1e30f;
                     if (col1 < n_groups) scores_out[(size_t)tok0 * scores_stride + col1] = (col1 < max_g0) ? f1 : -1e30f;
@@ -1976,6 +1984,48 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_paged(
     }
 }
 
+// Phase 4A: Bit-exact boundary Group-4 indexer score override for Adaptive T=8 Tree in sparse mode (>2051 tok).
+// At most 1 group g_b = base_pos >> 2 is completed by tree nodes (depth <= 3); each node scores against
+// its own branch's exact tree_idx_k[comp_node] -> 100% 0-DIFF across 2K..1M context!
+// Grid: (1), Block: (128) -> 4 warps (each warp = 1 head h=0..3, 32 lanes = 4 int8s/lane)
+__global__ void __launch_bounds__(128) k_qsa_idx_score_tree_boundary(
+    const int8_t* __restrict__ idx_q_s8,     // [8, 4, 128]
+    const float* __restrict__ idx_q_sc,      // [8, 4]
+    const int8_t* __restrict__ tree_idx_k,   // [8, 128]
+    const float* __restrict__ tree_idx_sc,   // [8]
+    float* __restrict__ scores_out,          // [8, scores_stride]
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride,
+    const TreeMeta* __restrict__ tree
+) {
+    if (tree == nullptr || tree->is_tree == 0) return;
+    int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
+    int g_b   = base_pos >> 2;
+    int dep_c = 3 - (base_pos & 3); // depth at which g_b completes (0..3)
+    int h     = threadIdx.x >> 5;   // 0..3
+    int lane  = threadIdx.x & 31;   // 0..31 -> 4 elements [lane*4 .. lane*4+3]
+    __shared__ float s_h[4];
+
+    for (int tok = 0; tok < 8; ++tok) {
+        if ((int)tree->depth[tok] < dep_c) continue;
+        int comp_node = (int)tree->path_node[tok][dep_c];
+        int q4 = *reinterpret_cast<const int*>(idx_q_s8 + ((size_t)tok * 4 + h) * 128 + lane * 4);
+        int k4 = *reinterpret_cast<const int*>(tree_idx_k + (size_t)comp_node * 128 + lane * 4);
+        int acc = __dp4a(q4, k4, 0);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) {
+            float qsc = idx_q_sc[tok * 4 + h];
+            float ksc = tree_idx_sc[comp_node];
+            s_h[h] = fmaxf(0.0f, (float)acc * qsc * ksc);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            scores_out[(size_t)tok * scores_stride + g_b] = (s_h[0] + s_h[1]) + (s_h[2] + s_h[3]);
+        }
+        __syncthreads();
+    }
+}
+
 // ============================================================================
 // 8. Exact QSA Top-512 Groups (= 2,048 KV tokens) Fast Histogram Selector!
 //    Wave 22b: zero-bin skip, 256 bins -> selects 512 group IDs in <0.05 ms!
@@ -1984,13 +2034,15 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_paged(
 __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     const float* __restrict__ scores, // [B, scores_stride]
     int* __restrict__ topk_grp,       // [B, 512]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride,
+    const TreeMeta* __restrict__ tree = nullptr
 ) {
     constexpr int GRP_BUDGET = 512;
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int b = blockIdx.x;
     int tid = threadIdx.x;
-    int valid_g = (base_pos + b + 1) >> 2;
+    int b_dep = (tree != nullptr && tree->is_tree != 0) ? (int)tree->depth[b] : b;
+    int valid_g = (base_pos + b_dep + 1) >> 2;
     const float* sc = scores + (size_t)b * scores_stride;
     int* dst = topk_grp + (size_t)b * GRP_BUDGET;
 
@@ -2126,7 +2178,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     float* __restrict__ idx_k_grp_sc_cache,      // [max_groups] FP32
     __nv_bfloat16* __restrict__ idx_k_raw_saved, // [B, 128] (nullable)
     const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
-    const TreeMeta* __restrict__ tree = nullptr
+    const TreeMeta* __restrict__ tree = nullptr,
+    int8_t* __restrict__ tree_idx_k = nullptr,
+    float* __restrict__ tree_idx_sc = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2270,8 +2324,10 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];
             if (idx_k_raw_saved != nullptr) idx_k_raw_saved[(size_t)b * 128 + d] = k_cur;
         }
-        if ((pos & 3) != 3) return; // uniform across CTA!
-        int g    = pos >> 2;
+        bool is_tree = (tree != nullptr && tree->is_tree != 0);
+        int grp_pos = is_tree ? rope_pos : pos;
+        if ((grp_pos & 3) != 3) return; // uniform across CTA!
+        int g    = grp_pos >> 2;
         int pos0 = g << 2;
         __shared__ float sm[4];
         __shared__ float s_buf[128];
@@ -2281,8 +2337,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int p = pos0 + j;
+                int src_slot = (p < base_pos) ? 0 : (is_tree ? (int)tree->path_node[b][p - base_pos] : (p - base_pos));
                 __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
-                                                  : idx_qk[(size_t)(p - base_pos) * 640 + 512 + d];
+                                                  : idx_qk[(size_t)src_slot * 640 + 512 + d];
                 sum += __bfloat162float(kv);
             }
             km = __bfloat162float(__float2bfloat16(sum * 0.25f));
@@ -2313,8 +2370,14 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
             float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
             int q = max(-127, min(127, __float2int_rn(x / sc)));
-            idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
-            if (d == 0) idx_k_grp_sc_cache[g] = sc;
+            if (is_tree && tree_idx_k != nullptr) {
+                tree_idx_k[(size_t)b * 128 + d] = (int8_t)q;
+                if (d == 0) tree_idx_sc[b] = sc;
+            }
+            if (!is_tree || b <= 3) {
+                idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
+                if (d == 0) idx_k_grp_sc_cache[g] = sc;
+            }
         }
     }
 }
@@ -2338,7 +2401,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
     uint8_t* const* __restrict__ idx_page_ptrs,  // [max_idx_pages] -> 1024 groups/page
     __nv_bfloat16* __restrict__ idx_k_raw_saved, // [B, 128] (nullable)
     const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
-    const TreeMeta* __restrict__ tree = nullptr
+    const TreeMeta* __restrict__ tree = nullptr,
+    int8_t* __restrict__ tree_idx_k = nullptr,
+    float* __restrict__ tree_idx_sc = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2486,8 +2551,10 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
             __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];
             if (idx_k_raw_saved != nullptr) idx_k_raw_saved[(size_t)b * 128 + d] = k_cur;
         }
-        if ((pos & 3) != 3) return;
-        int g    = pos >> 2;
+        bool is_tree = (tree != nullptr && tree->is_tree != 0);
+        int grp_pos = is_tree ? rope_pos : pos;
+        if ((grp_pos & 3) != 3) return;
+        int g    = grp_pos >> 2;
         int pos0 = g << 2;
         __shared__ float sm[4];
         __shared__ float s_buf[128];
@@ -2497,8 +2564,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int p = pos0 + j;
+                int src_slot = (p < base_pos) ? 0 : (is_tree ? (int)tree->path_node[b][p - base_pos] : (p - base_pos));
                 __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
-                                                  : idx_qk[(size_t)(p - base_pos) * 640 + 512 + d];
+                                                  : idx_qk[(size_t)src_slot * 640 + 512 + d];
                 sum += __bfloat162float(kv);
             }
             km = __bfloat162float(__float2bfloat16(sum * 0.25f));
@@ -2529,10 +2597,16 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
             float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
             float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
             int q = max(-127, min(127, __float2int_rn(x / sc)));
-            uint8_t* ipg = idx_page_ptrs[g >> IDX_PAGE_SHIFT];
-            int gloc = g & IDX_PAGE_MASK;
-            reinterpret_cast<int8_t*>(ipg + IDX_PAGE_K_OFF)[(size_t)gloc * 128 + d] = (int8_t)q;
-            if (d == 0) reinterpret_cast<float*>(ipg + IDX_PAGE_SC_OFF)[gloc] = sc;
+            if (is_tree && tree_idx_k != nullptr) {
+                tree_idx_k[(size_t)b * 128 + d] = (int8_t)q;
+                if (d == 0) tree_idx_sc[b] = sc;
+            }
+            if (!is_tree || b <= 3) {
+                uint8_t* ipg = idx_page_ptrs[g >> IDX_PAGE_SHIFT];
+                int gloc = g & IDX_PAGE_MASK;
+                reinterpret_cast<int8_t*>(ipg + IDX_PAGE_K_OFF)[(size_t)gloc * 128 + d] = (int8_t)q;
+                if (d == 0) reinterpret_cast<float*>(ipg + IDX_PAGE_SC_OFF)[gloc] = sc;
+            }
         }
     }
 }
