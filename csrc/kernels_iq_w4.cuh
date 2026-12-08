@@ -35,29 +35,29 @@ static_assert(sizeof(s8tc_tile_q4_0) == 288, "s8tc_tile_q4_0 size");
 
 struct alignas(16) s8tc_tile_iq4_xs {
     uint2 q[32];     // 256 B: raw IQ4_XS nibbles -> get_int_from_table_16
-    float d[16];     //  64 B: exact FP32 (b->d * (ls - 32))
+    half  d[16];     //  32 B: compact FP16 scale (b->d * (ls - 32))
 };
-static_assert(sizeof(s8tc_tile_iq4_xs) == 320, "s8tc_tile_iq4_xs size");
+static_assert(sizeof(s8tc_tile_iq4_xs) == 288, "s8tc_tile_iq4_xs size");
 
 struct alignas(16) s8tc_tile_q4_K {
-    uint2  q[32];    // 256 B
-    float2 dm[16];   // 128 B: exact FP32 (dw, dm)
+    uint2 q[32];     // 256 B
+    half2 dm[16];    //  64 B: compact FP16 (dw, dm) -> -16.7% VRAM & BW!
 };
-static_assert(sizeof(s8tc_tile_q4_K) == 384, "s8tc_tile_q4_K size");
+static_assert(sizeof(s8tc_tile_q4_K) == 320, "s8tc_tile_q4_K size");
 
 struct alignas(16) s8tc_tile_q5_K {
     uint2    ql[32]; // 256 B
     uint16_t qh[32]; //  64 B: 4 nibbles packed across 2 bytes -> 1 __byte_perm unpack!
-    float2   dm[16]; // 128 B
+    half2    dm[16]; //  64 B: compact FP16 (dw, dm) -> -14.3% VRAM & BW!
 };
-static_assert(sizeof(s8tc_tile_q5_K) == 448, "s8tc_tile_q5_K size");
+static_assert(sizeof(s8tc_tile_q5_K) == 384, "s8tc_tile_q5_K size");
 
 struct alignas(16) s8tc_tile_q6_K {
     uint2    ql[32]; // 256 B: unsigned 0..15 nibbles
     uint32_t qh[32]; // 128 B: byte j holds [a0_j(0..1), a2_j(2..3), a1_j(4..5), a3_j(6..7)]
-    float2   sc[16]; // 128 B: exact FP32 (sc0, sc1) -> 512 B power-of-2 cache-aligned!
+    half2    sc[16]; //  64 B: compact FP16 (sc0, sc1) -> -12.5% VRAM & BW!
 };
-static_assert(sizeof(s8tc_tile_q6_K) == 512, "s8tc_tile_q6_K size");
+static_assert(sizeof(s8tc_tile_q6_K) == 448, "s8tc_tile_q6_K size");
 
 template<int GTYPE>
 __host__ __device__ constexpr size_t s8tc_tile_bytes() {
@@ -140,12 +140,12 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
         uint32_t q0 = rp0 ? (uint32_t)get_int_b4((reinterpret_cast<const block_iq4_xs*>(rp0) + kbx)->qs, sub8 * 4 + gth) : 0u;
         uint32_t q1 = rp1 ? (uint32_t)get_int_b4((reinterpret_cast<const block_iq4_xs*>(rp1) + kbx)->qs, sub8 * 4 + gth) : 0u;
         t->q[lane] = make_uint2(q0, q1);
-        if (gth == 0) { t->d[gid] = dw0; t->d[gid + 8] = dw1; }
+        if (gth == 0) { t->d[gid] = __float2half(dw0); t->d[gid + 8] = __float2half(dw1); }
     } else if constexpr (GTYPE == GGML_TYPE_Q4_K) {
         auto* t = reinterpret_cast<s8tc_tile_q4_K*>(dst_tiles) + wid;
         t->q[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
                                 (a1 & 0x0F0F0F0Fu) | ((a3 & 0x0F0F0F0Fu) << 4));
-        if (gth == 0) { t->dm[gid] = make_float2(dw0, dm0); t->dm[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) { t->dm[gid] = __floats2half2_rn(dw0, dm0); t->dm[gid + 8] = __floats2half2_rn(dw1, dm1); }
     } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
         auto* t = reinterpret_cast<s8tc_tile_q5_K*>(dst_tiles) + wid;
         t->ql[lane] = make_uint2((a0 & 0x0F0F0F0Fu) | ((a2 & 0x0F0F0F0Fu) << 4),
@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
             qh |= (uint16_t)(nib << (j * 4));
         }
         t->qh[lane] = qh;
-        if (gth == 0) { t->dm[gid] = make_float2(dw0, dm0); t->dm[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) { t->dm[gid] = __floats2half2_rn(dw0, dm0); t->dm[gid + 8] = __floats2half2_rn(dw1, dm1); }
     } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
         auto* t = reinterpret_cast<s8tc_tile_q6_K*>(dst_tiles) + wid;
         uint32_t u0 = (uint32_t)__vadd4((int)a0, 0x20202020);
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(128) k_repack_to_s8tc(
                     | (((u1 >> 4) & 0x03030303u) << 4)
                     | (((u3 >> 4) & 0x03030303u) << 6);
         t->qh[lane] = qh;
-        if (gth == 0) { t->sc[gid] = make_float2(dw0, dm0); t->sc[gid + 8] = make_float2(dw1, dm1); }
+        if (gth == 0) { t->sc[gid] = __floats2half2_rn(dw0, dm0); t->sc[gid + 8] = __floats2half2_rn(dw1, dm1); }
     }
 }
 
@@ -281,14 +281,14 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         int2 v1 = get_int_from_table_16((int)q.y);
         a0 = (uint32_t)v0.x; a2 = (uint32_t)v0.y;
         a1 = (uint32_t)v1.x; a3 = (uint32_t)v1.y;
-        dw0 = t->d[gid]; dw1 = t->d[gid + 8];
+        dw0 = __half2float(t->d[gid]); dw1 = __half2float(t->d[gid + 8]);
         dm0 = dm1 = 0.0f;
     } else if constexpr (GTYPE == GGML_TYPE_Q4_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q4_K*>(tile_ptr);
         uint2 q = t->q[lane];
         a0 = (q.x >> 0) & 0x0F0F0F0Fu; a2 = (q.x >> 4) & 0x0F0F0F0Fu;
         a1 = (q.y >> 0) & 0x0F0F0F0Fu; a3 = (q.y >> 4) & 0x0F0F0F0Fu;
-        float2 f0 = t->dm[gid], f1 = t->dm[gid + 8];
+        float2 f0 = __half22float2(t->dm[gid]), f1 = __half22float2(t->dm[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q5_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q5_K*>(tile_ptr);
@@ -299,7 +299,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         a2 = ((ql.x >> 4) & 0x0F0F0F0Fu) | ((q32 << 3) & 0x10101010u);
         a1 = ((ql.y >> 0) & 0x0F0F0F0Fu) | ((q32 << 2) & 0x10101010u);
         a3 = ((ql.y >> 4) & 0x0F0F0F0Fu) | ((q32 << 1) & 0x10101010u);
-        float2 f0 = t->dm[gid], f1 = t->dm[gid + 8];
+        float2 f0 = __half22float2(t->dm[gid]), f1 = __half22float2(t->dm[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     } else if constexpr (GTYPE == GGML_TYPE_Q6_K) {
         const auto* t = reinterpret_cast<const s8tc_tile_q6_K*>(tile_ptr);
@@ -309,7 +309,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         a2 = (uint32_t)__vsub4((int)(((ql.x >> 4) & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u)), 0x20202020);
         a1 = (uint32_t)__vsub4((int)(((ql.y >> 0) & 0x0F0F0F0Fu) | ((qh >> 0) & 0x30303030u)), 0x20202020);
         a3 = (uint32_t)__vsub4((int)(((ql.y >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u)), 0x20202020);
-        float2 f0 = t->sc[gid], f1 = t->sc[gid + 8];
+        float2 f0 = __half22float2(t->sc[gid]), f1 = __half22float2(t->sc[gid + 8]);
         dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
     }
 }

@@ -540,8 +540,6 @@ struct Qwen4IQEngine {
     cudaGraphExec_t graph_t128_dense       = nullptr;
     cudaGraphExec_t graph_t128_sparse      = nullptr;
     cudaGraphExec_t graph_df_draft         = nullptr;
-    cudaGraphExec_t graph_df_verify_dense  = nullptr;
-    cudaGraphExec_t graph_df_verify_sparse = nullptr;
     cudaGraphExec_t graph_commit[8]{};
     cudaGraphExec_t graph_commit_draft[8]{}; // Tiny overlapped Commit(stream_aux) + DF2 Draft(stream) (0 extra 40L graphs!)
     bool graphs_captured = false;
@@ -2119,7 +2117,10 @@ struct Qwen4IQEngine {
         if (graph_t128_dense) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
         if (has_dflash) {
             bench("DFlash2 draft (graph)", [&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream)); }, 50);
-            bench("DF+Verify mega (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_df_verify_dense, stream)); }, 20);
+            bench("DF+Verify (graph)",     [&]() {
+                CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                CUDA_CHECK(cudaGraphLaunch(graph_t8_dense, stream));
+            }, 20);
             bench("commit(acc=5, graph)",  [&]() { CUDA_CHECK(cudaGraphLaunch(graph_commit[4], stream)); }, 30);
             int p_cm = 59;
             CUDA_CHECK(cudaMemcpyAsync(d_pos_commit, &p_cm, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -2254,7 +2255,6 @@ struct Qwen4IQEngine {
         clr(graph_t64_dense);        clr(graph_t64_sparse);
         clr(graph_t128_dense);       clr(graph_t128_sparse);
         clr(graph_df_draft);
-        clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
         for (int i = 0; i < 8; ++i) {
             clr(graph_commit[i]);
             clr(graph_commit_draft[i]);
@@ -2301,16 +2301,9 @@ struct Qwen4IQEngine {
             graph_t128_sparse = cap([&]() { forward_target_body(128, true, true,  d_pos, 0, true); });
         }
         if (has_dflash) {
-            graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
-            graph_df_verify_dense = cap([&]() {
+            graph_df_draft = cap([&]() {
                 dflash2_draft_body(d_df_ctx_len, 0);
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                forward_target_body(8, true, false, d_pos, 0, true);
-            });
-            graph_df_verify_sparse = cap([&]() {
-                dflash2_draft_body(d_df_ctx_len, 0);
-                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                forward_target_body(8, true, true, d_pos, 0, true);
             });
         }
         for (int n_acc = 1; n_acc <= 8; ++n_acc) {
@@ -2630,7 +2623,6 @@ struct Qwen4IQEngine {
                 if (ssd_dp) {
                     flush_pending_commit();
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
-                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
                     forward_target_body(8, true, sparse, d_pos, 0, true, true, cur_pos + 8);
                 } else if (pending_commit >= 1 && pending_commit <= 8) {
                     // Exp 4b: Overlapped Commit(stream_aux) + DFlash2 Draft(stream), then existing graph_t8 (0 extra 40L graphs!)
@@ -2641,7 +2633,8 @@ struct Qwen4IQEngine {
                     pending_commit = 0;
                 } else {
                     flush_pending_commit();
-                    CUDA_CHECK(cudaGraphLaunch(sparse ? graph_df_verify_sparse : graph_df_verify_dense, stream));
+                    CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    CUDA_CHECK(cudaGraphLaunch(sparse ? graph_t8_sparse : graph_t8_dense, stream));
                 }
                 CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             } else {
