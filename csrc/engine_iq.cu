@@ -1433,6 +1433,18 @@ struct Qwen4IQEngine {
         prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
+#ifdef _WIN32
+        {
+            size_t post_free = 0, post_total = 0;
+            if (cudaMemGetInfo(&post_free, &post_total) == cudaSuccess) {
+                if (post_free < (192ULL << 20)) {
+                    printf("  [WDDM-WARN] Only %.2f GiB VRAM free after graph capture (reserve=%d MiB); Windows WDDM may silently page VRAM!\n"
+                           "              Consider increasing --vram-reserve-mb (e.g. %d) or reducing --kv-vram-mb.\n",
+                           post_free / 1073741824.0, vram_reserve_mb, vram_reserve_mb + 256);
+                }
+            }
+        }
+#endif
     }
 
     void allocate_states_and_scratch(bool enable_wy) {
@@ -3095,7 +3107,12 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
-    int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = VOCAB_SIZE;
+#ifdef _WIN32
+    int vram_res = 768; // Windows WDDM compositor + CUDA Graph headroom guard (override with --vram-reserve-mb)
+#else
+    int vram_res = 384;
+#endif
+    int max_seq = 65536, max_new = 128, kv_mode = -1, force_vram = 0, df_vocab = VOCAB_SIZE;
     bool max_seq_explicit = false;
     bool dynamic_ctx = false;
     int  kv_vram_mb  = -1;

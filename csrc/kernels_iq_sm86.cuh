@@ -3443,11 +3443,13 @@ __global__ void __launch_bounds__(256) k_gdn_recurrence_v2_iq(
         S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
     }
     float S0[MAYBE_TREE ? 8 : 1];
+    (void)S0;
 
     const float nA  = ssm_a[vh];
     const float dtb = dt_bias[vh];
     constexpr float Q_SCALE = 0.08838834764831845f;
     const bool is_tree = MAYBE_TREE && (tree != nullptr && tree->is_tree != 0);
+    (void)is_tree;
 
     __shared__ float s_q[2][128], s_k[2][128], s_v[2][16], smem_q[2][4], smem_k[2][4];
     __shared__ float s_bd[2][2]; // [buf][0]=beta_t, [buf][1]=decay_t
