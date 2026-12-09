@@ -2017,7 +2017,7 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_v2(
 // ============================================================================
 // 5. GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 KV -> 3.23x faster prefill QSA!)
 // ============================================================================
-template<int KV_MODE>
+template<int KV_MODE, bool FAST_V2 = false>
 __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     const __nv_bfloat16* __restrict__ Q,
     const void* __restrict__ K_cache,
@@ -2051,13 +2051,14 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     __shared__ half  sQ[8][264];
     __shared__ half  sK[16][264];
     __shared__ half  sV[16][264];
-    __shared__ float sS_part[4][16][8];
-    __shared__ float sS[16][8];
-    __shared__ half  sP[8][24];
+    __shared__ float sS_part[4][16][FAST_V2 ? 9 : 8];
+    __shared__ float sS[FAST_V2 ? 1 : 16][FAST_V2 ? 1 : 8];
+    __shared__ half  sP[8][FAST_V2 ? 18 : 24];
     __shared__ float s_alpha[8];
     __shared__ float s_m[8];
     __shared__ float s_l[8];
     __shared__ int   s_pos[16];
+    (void)sS;
 
     for (int idx = tid; idx < 8 * 32; idx += 128) {
         int qh_l = idx >> 5, c = (idx & 31) * 8;
@@ -2072,15 +2073,14 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
         *reinterpret_cast<uint4*>(&sQ[qh_l][c]) = *reinterpret_cast<const uint4*>(h);
     }
     if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
-    __syncthreads();
 
     float acc_o[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
     int d_base = wid * 64;
     const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
 
-    for (int ii = i0; ii < i1; ii += 16) {
+    auto resolve_tile_pos = [&](int tile_ii) {
         if (tid < 16) {
-            int idx = ii + tid, pos = -1;
+            int idx = tile_ii + tid, pos = -1;
             if (idx < i1) {
                 if (grp_ptr != nullptr) {
                     if (idx < n_grp_items * 4) { int g = grp_ptr[idx >> 2]; if (g >= 0) pos = (g << 2) + (idx & 3); }
@@ -2089,7 +2089,17 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
             }
             s_pos[tid] = (pos >= 0 && pos < valid_len) ? pos : -1;
         }
-        __syncthreads();
+    };
+    if constexpr (FAST_V2) {
+        if (i0 < i1) resolve_tile_pos(i0);
+    }
+    __syncthreads();
+
+    for (int ii = i0; ii < i1; ii += 16) {
+        if constexpr (!FAST_V2) {
+            resolve_tile_pos(ii);
+            __syncthreads();
+        }
 
         for (int idx = tid; idx < 16 * 32; idx += 128) {
             int kt = idx >> 5, c = (idx & 31) * 8;
@@ -2159,31 +2169,63 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
         sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
         sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
         __syncthreads();
-        {
-            int kv_r = tid >> 3, qh_l = tid & 7;
-            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
-            sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
-        }
-        __syncthreads();
 
-        if (tid < 8) {
-            int qh_l = tid;
-            float m_old = s_m[qh_l], m_new = m_old;
-            #pragma unroll
-            for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
-            float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+        if constexpr (FAST_V2) {
+            // Exp 8.2a: 128-thread half-warp-per-head fused reduction + parallel expf softmax (-1 barrier, 16x expf!)
+            int qh_l = tid >> 4;
+            int kv_r = tid & 15;
+            bool ok = (s_pos[kv_r] >= 0);
+            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+            float score = ok ? tot : -1e30f;
+            float m_tile = score;
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 8));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 4));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 2));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 1));
+            float m_old = s_m[qh_l];
+            float m_new = fmaxf(m_old, m_tile);
+            float p = ok ? __expf(score - m_new) : 0.0f;
+            sP[qh_l][kv_r] = __float2half(p);
+            int base_lane = (qh_l & 1) * 16;
             float l_add = 0.0f;
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
-                float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
-                sP[qh_l][k] = __float2half(p);
-                l_add += p;
+                l_add += __shfl_sync(0xFFFFFFFFu, p, base_lane + k);
             }
-            s_alpha[qh_l] = alpha;
-            s_m[qh_l] = m_new;
-            s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            if (kv_r == 0) {
+                float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                s_alpha[qh_l] = alpha;
+                s_m[qh_l] = m_new;
+                s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            }
+            __syncthreads();
+        } else {
+            {
+                int kv_r = tid >> 3, qh_l = tid & 7;
+                float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+                sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
+            }
+            __syncthreads();
+
+            if (tid < 8) {
+                int qh_l = tid;
+                float m_old = s_m[qh_l], m_new = m_old;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
+                float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                float l_add = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
+                    sP[qh_l][k] = __float2half(p);
+                    l_add += p;
+                }
+                s_alpha[qh_l] = alpha;
+                s_m[qh_l] = m_new;
+                s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         float al0 = s_alpha[2*gth + 0], al1 = s_alpha[2*gth + 1];
         uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2]);
@@ -2203,6 +2245,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
             uint32_t va2 = *reinterpret_cast<const uint32_t*>(&hv2);
             uint32_t va3 = *reinterpret_cast<const uint32_t*>(&hv3);
             mma_m16n8k16_f16(acc_o[im][0], acc_o[im][1], acc_o[im][2], acc_o[im][3], va0, va1, va2, va3, pb0, pb1);
+        }
+        if constexpr (FAST_V2) {
+            if (ii + 16 < i1) resolve_tile_pos(ii + 16);
         }
         __syncthreads();
     }
@@ -2224,7 +2269,7 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
 }
 
 // Paged GQA-8 FP16-TC Attention (BF16 / INT8 / INT4 KV, 0-diff with flat!)
-template<int KV_MODE>
+template<int KV_MODE, bool FAST_V2 = false>
 __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
     const __nv_bfloat16* __restrict__ Q,
     uint8_t* const* __restrict__ kv_page_ptrs,
@@ -2255,14 +2300,15 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
     __shared__ half  sQ[8][264];
     __shared__ half  sK[16][264];
     __shared__ half  sV[16][264];
-    __shared__ float sS_part[4][16][8];
-    __shared__ float sS[16][8];
-    __shared__ half  sP[8][24];
+    __shared__ float sS_part[4][16][FAST_V2 ? 9 : 8];
+    __shared__ float sS[FAST_V2 ? 1 : 16][FAST_V2 ? 1 : 8];
+    __shared__ half  sP[8][FAST_V2 ? 18 : 24];
     __shared__ float s_alpha[8];
     __shared__ float s_m[8];
     __shared__ float s_l[8];
     __shared__ int   s_pos[16];
     __shared__ const uint8_t* s_pg[16];
+    (void)sS;
 
     for (int idx = tid; idx < 8 * 32; idx += 128) {
         int qh_l = idx >> 5, c = (idx & 31) * 8;
@@ -2277,16 +2323,15 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
         *reinterpret_cast<uint4*>(&sQ[qh_l][c]) = *reinterpret_cast<const uint4*>(h);
     }
     if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
-    __syncthreads();
 
     float acc_o[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
     int d_base = wid * 64;
     const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
     const auto lay = get_kv_page_layout(KV_MODE);
 
-    for (int ii = i0; ii < i1; ii += 16) {
+    auto resolve_tile_pos = [&](int tile_ii) {
         if (tid < 16) {
-            int idx = ii + tid, pos = -1;
+            int idx = tile_ii + tid, pos = -1;
             if (idx < i1) {
                 if (grp_ptr != nullptr) {
                     if (idx < n_grp_items * 4) { int g = grp_ptr[idx >> 2]; if (g >= 0) pos = (g << 2) + (idx & 3); }
@@ -2297,7 +2342,17 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
             s_pos[tid] = vp;
             s_pg[tid]  = (vp >= 0) ? kv_page_ptrs[vp >> KV_PAGE_SHIFT] : nullptr;
         }
-        __syncthreads();
+    };
+    if constexpr (FAST_V2) {
+        if (i0 < i1) resolve_tile_pos(i0);
+    }
+    __syncthreads();
+
+    for (int ii = i0; ii < i1; ii += 16) {
+        if constexpr (!FAST_V2) {
+            resolve_tile_pos(ii);
+            __syncthreads();
+        }
 
         for (int idx = tid; idx < 16 * 32; idx += 128) {
             int kt = idx >> 5, c = (idx & 31) * 8;
@@ -2369,31 +2424,62 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
         sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
         sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
         __syncthreads();
-        {
-            int kv_r = tid >> 3, qh_l = tid & 7;
-            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
-            sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
-        }
-        __syncthreads();
 
-        if (tid < 8) {
-            int qh_l = tid;
-            float m_old = s_m[qh_l], m_new = m_old;
-            #pragma unroll
-            for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
-            float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+        if constexpr (FAST_V2) {
+            int qh_l = tid >> 4;
+            int kv_r = tid & 15;
+            bool ok = (s_pos[kv_r] >= 0);
+            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+            float score = ok ? tot : -1e30f;
+            float m_tile = score;
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 8));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 4));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 2));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 1));
+            float m_old = s_m[qh_l];
+            float m_new = fmaxf(m_old, m_tile);
+            float p = ok ? __expf(score - m_new) : 0.0f;
+            sP[qh_l][kv_r] = __float2half(p);
+            int base_lane = (qh_l & 1) * 16;
             float l_add = 0.0f;
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
-                float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
-                sP[qh_l][k] = __float2half(p);
-                l_add += p;
+                l_add += __shfl_sync(0xFFFFFFFFu, p, base_lane + k);
             }
-            s_alpha[qh_l] = alpha;
-            s_m[qh_l] = m_new;
-            s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            if (kv_r == 0) {
+                float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                s_alpha[qh_l] = alpha;
+                s_m[qh_l] = m_new;
+                s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            }
+            __syncthreads();
+        } else {
+            {
+                int kv_r = tid >> 3, qh_l = tid & 7;
+                float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+                sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
+            }
+            __syncthreads();
+
+            if (tid < 8) {
+                int qh_l = tid;
+                float m_old = s_m[qh_l], m_new = m_old;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
+                float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                float l_add = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
+                    sP[qh_l][k] = __float2half(p);
+                    l_add += p;
+                }
+                s_alpha[qh_l] = alpha;
+                s_m[qh_l] = m_new;
+                s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         float al0 = s_alpha[2*gth + 0], al1 = s_alpha[2*gth + 1];
         uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2]);
@@ -2413,6 +2499,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_paged_iq(
             uint32_t va2 = *reinterpret_cast<const uint32_t*>(&hv2);
             uint32_t va3 = *reinterpret_cast<const uint32_t*>(&hv3);
             mma_m16n8k16_f16(acc_o[im][0], acc_o[im][1], acc_o[im][2], acc_o[im][3], va0, va1, va2, va3, pb0, pb1);
+        }
+        if constexpr (FAST_V2) {
+            if (ii + 16 < i1) resolve_tile_pos(ii + 16);
         }
         __syncthreads();
     }
@@ -5018,7 +5107,7 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_gathered_iq(
 // historical Top-512 groups from contiguous VRAM g_buf (960 GB/s!) and boundary/tail/overflow from kv_page_ptrs.
 // 100% bit-exact 0-DIFF with k_qsa_gqa8_f16tc_paged_iq!
 // Grid: (qb <= 512, 2 /*kh*/, n_splits), Block: (128)
-template<int KV_MODE>
+template<int KV_MODE, bool FAST_V2 = false>
 __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
     const __nv_bfloat16* __restrict__ Q,
     uint8_t* const* __restrict__ kv_page_ptrs,
@@ -5051,9 +5140,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
     __shared__ half  sQ[8][264];
     __shared__ half  sK[16][264];
     __shared__ half  sV[16][264];
-    __shared__ float sS_part[4][16][8];
-    __shared__ float sS[16][8];
-    __shared__ half  sP[8][24];
+    __shared__ float sS_part[4][16][FAST_V2 ? 9 : 8];
+    __shared__ float sS[FAST_V2 ? 1 : 16][FAST_V2 ? 1 : 8];
+    __shared__ half  sP[8][FAST_V2 ? 18 : 24];
     __shared__ float s_alpha[8];
     __shared__ float s_m[8];
     __shared__ float s_l[8];
@@ -5061,6 +5150,7 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
     __shared__ int   s_u[16];
     __shared__ uint8_t s_ok[16];
     __shared__ const uint8_t* s_pg[16];
+    (void)sS;
 
     for (int idx = tid; idx < 8 * 32; idx += 128) {
         int qh_l = idx >> 5, c = (idx & 31) * 8;
@@ -5075,7 +5165,6 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
         *reinterpret_cast<uint4*>(&sQ[qh_l][c]) = *reinterpret_cast<const uint4*>(h);
     }
     if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
-    __syncthreads();
 
     float acc_o[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
     int d_base = wid * 64;
@@ -5084,9 +5173,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
     const auto lay = get_kv_page_layout(KV_MODE);
     (void)topk_grp;
 
-    for (int ii = i0; ii < i1; ii += 16) {
+    auto resolve_tile_g = [&](int tile_ii) {
         if (tid < 16) {
-            int idx = ii + tid;
+            int idx = tile_ii + tid;
             int u_slot = -1;
             int pos = -1;
             if (idx < i1) {
@@ -5108,7 +5197,17 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
             s_ok[tid]  = (u_slot >= 0 || vp >= 0) ? 1 : 0;
             s_pg[tid]  = (vp >= 0) ? kv_page_ptrs[vp >> KV_PAGE_SHIFT] : nullptr;
         }
-        __syncthreads();
+    };
+    if constexpr (FAST_V2) {
+        if (i0 < i1) resolve_tile_g(i0);
+    }
+    __syncthreads();
+
+    for (int ii = i0; ii < i1; ii += 16) {
+        if constexpr (!FAST_V2) {
+            resolve_tile_g(ii);
+            __syncthreads();
+        }
 
         for (int idx = tid; idx < 16 * 32; idx += 128) {
             int kt = idx >> 5, c = (idx & 31) * 8;
@@ -5234,31 +5333,62 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
         sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
         sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
         __syncthreads();
-        {
-            int kv_r = tid >> 3, qh_l = tid & 7;
-            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
-            sS[kv_r][qh_l] = s_ok[kv_r] ? tot : -1e30f;
-        }
-        __syncthreads();
 
-        if (tid < 8) {
-            int qh_l = tid;
-            float m_old = s_m[qh_l], m_new = m_old;
-            #pragma unroll
-            for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
-            float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+        if constexpr (FAST_V2) {
+            int qh_l = tid >> 4;
+            int kv_r = tid & 15;
+            bool ok = (s_ok[kv_r] != 0);
+            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+            float score = ok ? tot : -1e30f;
+            float m_tile = score;
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 8));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 4));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 2));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xFFFFFFFFu, m_tile, 1));
+            float m_old = s_m[qh_l];
+            float m_new = fmaxf(m_old, m_tile);
+            float p = ok ? __expf(score - m_new) : 0.0f;
+            sP[qh_l][kv_r] = __float2half(p);
+            int base_lane = (qh_l & 1) * 16;
             float l_add = 0.0f;
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
-                float p = s_ok[k] ? __expf(sS[k][qh_l] - m_new) : 0.0f;
-                sP[qh_l][k] = __float2half(p);
-                l_add += p;
+                l_add += __shfl_sync(0xFFFFFFFFu, p, base_lane + k);
             }
-            s_alpha[qh_l] = alpha;
-            s_m[qh_l] = m_new;
-            s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            if (kv_r == 0) {
+                float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                s_alpha[qh_l] = alpha;
+                s_m[qh_l] = m_new;
+                s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            }
+            __syncthreads();
+        } else {
+            {
+                int kv_r = tid >> 3, qh_l = tid & 7;
+                float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+                sS[kv_r][qh_l] = s_ok[kv_r] ? tot : -1e30f;
+            }
+            __syncthreads();
+
+            if (tid < 8) {
+                int qh_l = tid;
+                float m_old = s_m[qh_l], m_new = m_old;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
+                float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                float l_add = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    float p = s_ok[k] ? __expf(sS[k][qh_l] - m_new) : 0.0f;
+                    sP[qh_l][k] = __float2half(p);
+                    l_add += p;
+                }
+                s_alpha[qh_l] = alpha;
+                s_m[qh_l] = m_new;
+                s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         float al0 = s_alpha[2*gth + 0], al1 = s_alpha[2*gth + 1];
         uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2]);
@@ -5278,6 +5408,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_gathered_iq(
             uint32_t va2 = *reinterpret_cast<const uint32_t*>(&hv2);
             uint32_t va3 = *reinterpret_cast<const uint32_t*>(&hv3);
             mma_m16n8k16_f16(acc_o[im][0], acc_o[im][1], acc_o[im][2], acc_o[im][3], va0, va1, va2, va3, pb0, pb1);
+        }
+        if constexpr (FAST_V2) {
+            if (ii + 16 < i1) resolve_tile_g(ii + 16);
         }
         __syncthreads();
     }
