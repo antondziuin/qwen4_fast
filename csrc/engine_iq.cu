@@ -2117,22 +2117,59 @@ struct Qwen4IQEngine {
                 if (dynamic_ctx) {
                     uint8_t** kv_ptrs = kv_mgr.kv_page_ptrs(qi);
                     if (!is_verify && B >= 64) {
-                        if (kv_mode == 0) {
-                            k_qsa_gqa8_f16tc_paged_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                                d_q_rot, kv_ptrs, topk_arg,
-                                d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                        } else if (kv_mode == 1) {
-                            k_qsa_gqa8_f16tc_paged_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                                d_q_rot, kv_ptrs, topk_arg,
-                                d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                        if (qsa_gather && use_sparse && kv_has_ram_cached > 0 && d_pf_W_bf16 != nullptr) {
+                            uint8_t* g_scr = reinterpret_cast<uint8_t*>(d_pf_W_bf16);
+                            int max_u = (kv_mode == 0) ? 4096 : ((kv_mode == 1) ? 8192 : 16384);
+                            for (int q0 = 0; q0 < B; q0 += 512) {
+                                int qb = std::min(512, B - q0);
+                                const int* tk_q = topk_arg + (size_t)q0 * 512;
+                                k_qsa_union_remap_iq<<<1, 512, 0, stream>>>(tk_q, g_scr, pos_ptr, pos_imm + q0, qb, max_u, 32768, nullptr);
+                                if (kv_mode == 0) {
+                                    k_qsa_gather_unique_kv_iq<0><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
+                                    k_qsa_gqa8_f16tc_gathered_iq<0><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(
+                                        d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr,
+                                        d_part_O + (size_t)q0 * 16 * n_splits * 256,
+                                        d_part_m + (size_t)q0 * 16 * n_splits,
+                                        d_part_l + (size_t)q0 * 16 * n_splits,
+                                        pos_ptr, pos_imm + q0, n_splits);
+                                } else if (kv_mode == 1) {
+                                    k_qsa_gather_unique_kv_iq<1><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
+                                    k_qsa_gqa8_f16tc_gathered_iq<1><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(
+                                        d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr,
+                                        d_part_O + (size_t)q0 * 16 * n_splits * 256,
+                                        d_part_m + (size_t)q0 * 16 * n_splits,
+                                        d_part_l + (size_t)q0 * 16 * n_splits,
+                                        pos_ptr, pos_imm + q0, n_splits);
+                                } else {
+                                    k_qsa_gather_unique_kv_iq<2><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
+                                    k_qsa_gqa8_f16tc_gathered_iq<2><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(
+                                        d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr,
+                                        d_part_O + (size_t)q0 * 16 * n_splits * 256,
+                                        d_part_m + (size_t)q0 * 16 * n_splits,
+                                        d_part_l + (size_t)q0 * 16 * n_splits,
+                                        pos_ptr, pos_imm + q0, n_splits);
+                                }
+                            }
                         } else {
-                            k_qsa_gqa8_f16tc_paged_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                                d_q_rot, kv_ptrs, topk_arg,
-                                d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (kv_mode == 0) {
+                                k_qsa_gqa8_f16tc_paged_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                                    d_q_rot, kv_ptrs, topk_arg,
+                                    d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            } else if (kv_mode == 1) {
+                                k_qsa_gqa8_f16tc_paged_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                                    d_q_rot, kv_ptrs, topk_arg,
+                                    d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            } else {
+                                k_qsa_gqa8_f16tc_paged_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                                    d_q_rot, kv_ptrs, topk_arg,
+                                    d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            }
                         }
-                    } else if (qsa_gather && use_sparse && B >= 2 && B <= 8 && d_pf_W_bf16 != nullptr) {
+                    } else if (qsa_gather && use_sparse && B >= 2 && B <= 128 && d_pf_W_bf16 != nullptr) {
                         uint8_t* g_scr = reinterpret_cast<uint8_t*>(d_pf_W_bf16);
-                        k_qsa_union_remap_iq<<<1, 512, 0, stream>>>(topk_arg, g_scr, pos_ptr, pos_imm, B, d_kv_has_ram);
+                        int max_u   = (kv_mode == 0) ? 4096 : ((kv_mode == 1) ? 8192 : 16384);
+                        int ht_size = (B <= 8) ? 8192 : 32768;
+                        k_qsa_union_remap_iq<<<1, 512, 0, stream>>>(topk_arg, g_scr, pos_ptr, pos_imm, B, max_u, ht_size, d_kv_has_ram);
                         if (kv_mode == 0) {
                             k_qsa_gather_unique_kv_iq<0><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, d_kv_has_ram);
                             k_qsa_splitkv_gqa8_gathered_iq<0><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
@@ -2422,7 +2459,8 @@ struct Qwen4IQEngine {
               [&]() { CUDA_CHECK(cudaGraphLaunch(sp ? graph_t1_sparse : graph_t1_dense, stream)); }, 30);
         bench(sp ? "T=8 sparse (graph)" : "T=8 verify (graph)",
               [&]() { CUDA_CHECK(cudaGraphLaunch(sp ? graph_t8_sparse : graph_t8_dense, stream)); }, 20);
-        if (graph_t16_dense && !sp) bench("T=16 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t16_dense, stream)); }, 15);
+        if (graph_t16_dense) bench(sp ? "T=16 sparse (graph)" : "T=16 verify (graph)",
+              [&]() { CUDA_CHECK(cudaGraphLaunch(sp ? graph_t16_sparse : graph_t16_dense, stream)); }, 15);
         if (graph_t32_dense && !sp) bench("T=32 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t32_dense, stream)); }, 10);
         if (graph_t64_dense && !sp) bench("T=64 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t64_dense, stream)); }, 10);
         if (graph_t128_dense && !sp) bench("T=128 verify (graph)",[&]() { CUDA_CHECK(cudaGraphLaunch(graph_t128_dense, stream)); }, 8);
@@ -2440,7 +2478,7 @@ struct Qwen4IQEngine {
         reset_state();
     }
 
-    void profile_breakdown(int p0 = 64) {
+    void profile_breakdown(int p0 = 64, bool include_prefill = false) {
         StageProfiler sp;
         sp.init();
         prof_ptr = &sp;
@@ -2450,27 +2488,32 @@ struct Qwen4IQEngine {
             "Shared (40x)", "MoE Route (40x)", "MoE GU (40x)", "MoE Down (40x)",
             "Output HC", "LM Head (1x)"
         };
-        bool use_sp = (p0 + 8 > 2051);
-        int64_t toks[8] = {9707, 1879, 315, 279, 198, 220, 458, 1283};
+        int max_b = include_prefill ? std::max(8, pf_chunk) : 8;
+        int64_t toks8[8] = {9707, 1879, 315, 279, 198, 220, 458, 1283};
+        std::vector<int64_t> toks(max_b);
+        for (int i = 0; i < max_b; ++i) toks[i] = toks8[i & 7];
         if (dynamic_ctx) {
             for (int cur = 0; cur < p0; cur += 256) {
                 ensure_dynamic_ctx(std::min(p0, cur + 256), cur);
             }
-            ensure_dynamic_ctx(p0 + 8, p0);
+            ensure_dynamic_ctx(p0 + max_b, p0);
         }
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, toks, sizeof(toks), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, toks.data(), (size_t)max_b * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
 
-        auto run_case = [&](const char* label, int B, bool is_verify, int iters) {
-            for (int w = 0; w < 2; ++w) forward_target_body<false>(B, is_verify, use_sp, d_pos, 0, true);
+        auto run_case = [&](const char* label, int B, bool is_verify, int iters, bool imm_pos = false) {
+            bool sp_b = (p0 + B > 2051);
+            const int* pp = imm_pos ? nullptr : d_pos;
+            int pi = imm_pos ? p0 : 0;
+            for (int w = 0; w < 2; ++w) forward_target_body<false>(B, is_verify, sp_b, pp, pi, true);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             sp.reset();
             for (int i = 0; i < iters; ++i) {
-                forward_target_body<true>(B, is_verify, use_sp, d_pos, 0, true);
+                forward_target_body<true>(B, is_verify, sp_b, pp, pi, true);
             }
             double sum = 0.0;
             for (int s = 0; s < StageProfiler::S_COUNT; ++s) sum += sp.ms[s] / iters;
-            printf("  [BREAKDOWN %s pos=%d%s] sum=%.3f ms (avg of %d iters)\n", label, p0, use_sp ? " SPARSE" : "", sum, iters);
+            printf("  [BREAKDOWN %s pos=%d%s] sum=%.3f ms (avg of %d iters)\n", label, p0, sp_b ? " SPARSE" : "", sum, iters);
             for (int s = 0; s < StageProfiler::S_COUNT; ++s) {
                 double avg = sp.ms[s] / iters;
                 printf("    %-18s : %7.3f ms (%5.1f%%)\n", names[s], avg, (sum > 0.0) ? (100.0 * avg / sum) : 0.0);
@@ -2478,6 +2521,11 @@ struct Qwen4IQEngine {
         };
         run_case("B=1", 1, false, 10);
         run_case("B=8", 8, true,  10);
+        if (include_prefill) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "B=%d PF", pf_chunk);
+            run_case(lbl, pf_chunk, false, 5, true);
+        }
         prof_ptr = nullptr;
         sp.destroy();
         reset_state();
@@ -3226,6 +3274,7 @@ int main(int argc, char** argv) {
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool profile_bd   = false;
+    bool profile_pf   = false;
     int  profile_pos  = 64;
     bool no_wy = false;
     bool serve_stdin = false;
@@ -3243,6 +3292,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-expert-profile") dump_prof = next();
         else if (a == "--profile-step")    profile_step = true;
         else if (a == "--profile-breakdown") profile_bd = true;
+        else if (a == "--profile-prefill") { profile_bd = true; profile_pf = true; }
         else if (a == "--profile-pos")     profile_pos  = std::stoi(next());
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
@@ -3332,7 +3382,7 @@ int main(int argc, char** argv) {
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency(profile_pos);
-    if (profile_bd)   eng.profile_breakdown(profile_pos);
+    if (profile_bd)   eng.profile_breakdown(profile_pos, profile_pf);
 
     auto stop_ids = parse_i64_csv(stop_str);
 
