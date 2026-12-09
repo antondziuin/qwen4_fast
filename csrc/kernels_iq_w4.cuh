@@ -3697,6 +3697,7 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
 }
 
 // Batched QSA Indexer Scorer: Grid (n_splits, n_q8_tiles) -> 64 queries concurrent in L2!
+template<bool L2_TILE = false>
 __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
     const int8_t* __restrict__ idx_q_s8,     // [B, 4, 128]
     const float* __restrict__ idx_q_sc,      // [B, 4]
@@ -3705,7 +3706,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
     float* __restrict__ scores_out,          // [B, scores_stride]
     const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int total_B
 ) {
-    int q0 = blockIdx.y * 8;
+    int q0 = (L2_TILE ? (int)blockIdx.x : (int)blockIdx.y) * 8;
     if (q0 >= total_B) return;
     int active_B = min(8, total_B - q0);
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm + q0;
@@ -3736,9 +3737,21 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
         }
     }
 
-    int g_start = (blockIdx.x * 4 + wid) * 8;
-    int g_step  = gridDim.x * 32;
-    for (int gb = g_start; gb < n_groups; gb += g_step) {
+    int g_start, g_end, g_step;
+    if constexpr (L2_TILE) {
+        int total_chunks = (n_groups + 31) >> 5;
+        int c_per_sp = (total_chunks + (int)gridDim.y - 1) / (int)gridDim.y;
+        int c0 = (int)blockIdx.y * c_per_sp;
+        int c1 = min(total_chunks, c0 + c_per_sp);
+        g_start = (c0 * 4 + wid) * 8;
+        g_end   = min(n_groups, c1 * 32);
+        g_step  = 32;
+    } else {
+        g_start = ((int)blockIdx.x * 4 + wid) * 8;
+        g_end   = n_groups;
+        g_step  = (int)gridDim.x * 32;
+    }
+    for (int gb = g_start; gb < g_end; gb += g_step) {
         int gn = gb + gid;
         bool valid_g = (gn < n_groups);
         int acc[2][4] = {{0,0,0,0},{0,0,0,0}};
@@ -3784,6 +3797,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
 
 // Paged Batched QSA Indexer Scorer: Grid (n_splits, n_q8_tiles), 1 page lookup per 8-group tile!
 // Optional Exp 7.4b: when d_use_g != nullptr && *d_use_g != 0, reads gathered contiguous VRAM (g_idx_k, g_idx_sc)!
+template<bool L2_TILE = false>
 __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     const int8_t* __restrict__ idx_q_s8,          // [B, 4, 128]
     const float* __restrict__ idx_q_sc,           // [B, 4]
@@ -3794,7 +3808,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     const float* __restrict__ g_idx_sc = nullptr,
     const int* __restrict__ d_use_g = nullptr
 ) {
-    int q0 = blockIdx.y * 8;
+    int q0 = (L2_TILE ? (int)blockIdx.x : (int)blockIdx.y) * 8;
     if (q0 >= total_B) return;
     int active_B = min(8, total_B - q0);
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm + q0;
@@ -3826,9 +3840,21 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
         }
     }
 
-    int g_start = (blockIdx.x * 4 + wid) * 8;
-    int g_step  = gridDim.x * 32;
-    for (int gb = g_start; gb < n_groups; gb += g_step) {
+    int g_start, g_end, g_step;
+    if constexpr (L2_TILE) {
+        int total_chunks = (n_groups + 31) >> 5;
+        int c_per_sp = (total_chunks + (int)gridDim.y - 1) / (int)gridDim.y;
+        int c0 = (int)blockIdx.y * c_per_sp;
+        int c1 = min(total_chunks, c0 + c_per_sp);
+        g_start = (c0 * 4 + wid) * 8;
+        g_end   = min(n_groups, c1 * 32);
+        g_step  = 32;
+    } else {
+        g_start = ((int)blockIdx.x * 4 + wid) * 8;
+        g_end   = n_groups;
+        g_step  = (int)gridDim.x * 32;
+    }
+    for (int gb = g_start; gb < g_end; gb += g_step) {
         const int8_t* idx_k_grp_p;
         const float*  idx_k_grp_sc_p;
         int gloc_base;

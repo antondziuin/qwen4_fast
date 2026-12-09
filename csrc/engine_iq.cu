@@ -332,6 +332,7 @@ struct Qwen4IQEngine {
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
+    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + zero-contention warp-agg TopK-512 & float4 Pass-4
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -339,6 +340,7 @@ struct Qwen4IQEngine {
     int max_seq = 65536;
     int max_groups = 16384;
     int scores_cap_groups = 16384;
+    int scores_stride     = 16384; // Exp 9.1c: +64 float (256B) anti-alias pad breaks power-of-2 L2/DRAM set conflicts!
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
     int sm_count = 82;
@@ -412,8 +414,9 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (d_qsa_scores) CUDA_CHECK(cudaFree(d_qsa_scores));
         scores_cap_groups = new_cap;
+        scores_stride     = qsa_idx_v2 ? (scores_cap_groups + 64) : scores_cap_groups;
         idx_batch = desired_idx_batch(scores_cap_groups);
-        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_stride * sizeof(float)));
         if (graphs_captured) capture_graphs(false);
     }
 
@@ -1621,7 +1624,8 @@ struct Qwen4IQEngine {
             scores_cap_groups = max_groups;
             idx_batch = desired_idx_batch(scores_cap_groups);
         }
-        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
+        scores_stride = qsa_idx_v2 ? (scores_cap_groups + 64) : scores_cap_groups;
+        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_stride * sizeof(float)));
         size_t max_part_slots = std::max<size_t>({(size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1, (size_t)8 * 16 * 32});
 
         CUDA_CHECK(cudaMalloc(&d_topk_ids,      (size_t)C * 8 * sizeof(int)));
@@ -2158,29 +2162,29 @@ struct Qwen4IQEngine {
                         if (dynamic_ctx) {
                             k_qsa_idx_score_s8tc_paged<1><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, 1);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, 1);
                         } else {
                             k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, 1);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, 1);
                         }
-                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups);
+                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_stride);
                     } else if (B <= 8) {
                         if (dynamic_ctx) {
                             k_qsa_idx_score_s8tc_paged<8><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, tree_arg);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, B, tree_arg);
                         } else {
                             k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, tree_arg);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, B, tree_arg);
                         }
                         if (tree_arg != nullptr) {
                             k_qsa_idx_score_tree_boundary<<<1, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_tree_idx_k, d_tree_idx_sc,
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, tree_arg);
                         }
-                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
+                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_stride, tree_arg);
                     } else {
                         // Wave 4.5 + Exp 6.4b + Exp 7.4b: Batched 64-query concurrent QSA indexer
                         // When idx_pages spill to Tier-1 RAM (256K..1M prefill OR T=16..128 verify), gather 1 layer's
@@ -2211,26 +2215,50 @@ struct Qwen4IQEngine {
                             int n_sp = idx_batch64 ? std::max(8, std::min(128, 512 / std::max(n_q8, 1)))
                                                    : ((n_q8 >= 4) ? 64 : 128);
                             if (gather_idx_imm) {
-                                k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                    g_idx_k, g_idx_sc, d_qsa_scores,
-                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                                if (qsa_idx_v2) {
+                                    k_qsa_idx_score_s8tc_batched<true><<<dim3(n_q8, n_sp), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        g_idx_k, g_idx_sc, d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                } else {
+                                    k_qsa_idx_score_s8tc_batched<false><<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        g_idx_k, g_idx_sc, d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                }
                             } else if (dynamic_ctx) {
-                                k_qsa_idx_score_s8tc_batched_paged<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                    kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
-                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb,
-                                    gather_idx_dyn ? g_idx_k : nullptr,
-                                    gather_idx_dyn ? g_idx_sc : nullptr,
-                                    gather_idx_dyn ? d_idx_has_ram : nullptr);
+                                if (qsa_idx_v2) {
+                                    k_qsa_idx_score_s8tc_batched_paged<true><<<dim3(n_q8, n_sp), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb,
+                                        gather_idx_dyn ? g_idx_k : nullptr,
+                                        gather_idx_dyn ? g_idx_sc : nullptr,
+                                        gather_idx_dyn ? d_idx_has_ram : nullptr);
+                                } else {
+                                    k_qsa_idx_score_s8tc_batched_paged<false><<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb,
+                                        gather_idx_dyn ? g_idx_k : nullptr,
+                                        gather_idx_dyn ? g_idx_sc : nullptr,
+                                        gather_idx_dyn ? d_idx_has_ram : nullptr);
+                                }
                             } else {
-                                k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                    d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
-                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                                if (qsa_idx_v2) {
+                                    k_qsa_idx_score_s8tc_batched<true><<<dim3(n_q8, n_sp), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                } else {
+                                    k_qsa_idx_score_s8tc_batched<false><<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                }
                             }
                             k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, scores_cap_groups);
+                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, scores_stride);
                         }
                     }
                     topk_arg = d_qsa_topk;
@@ -3513,6 +3541,7 @@ int main(int argc, char** argv) {
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
+    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + zero-contention warp-agg TopK-512 & float4 Pass-4
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3581,6 +3610,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-pf-half-fuse")   pf_half_fuse  = false;
         else if (a == "--no-bf16-mmv512")    bf16_mmv512   = false;
         else if (a == "--no-idx-batch64")    idx_batch64   = false;
+        else if (a == "--no-qsa-idx-v2")     qsa_idx_v2    = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3641,6 +3671,7 @@ int main(int argc, char** argv) {
     eng.pf_half_fuse    = pf_half_fuse;
     eng.bf16_mmv512     = bf16_mmv512;
     eng.idx_batch64     = idx_batch64;
+    eng.qsa_idx_v2      = qsa_idx_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
