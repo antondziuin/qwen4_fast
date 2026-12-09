@@ -190,8 +190,15 @@ __global__ void __launch_bounds__(128) k_repack_lmhead_to_df_q4_0(
     int n_tiles = (N + 15) >> 4;
     int wid     = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (wid >= n_tiles * n_blks) return;
-    int tile_idx = wid / n_blks;
-    int blk      = wid % n_blks;
+    int tile_idx, blk;
+    if ((n_blks & (n_blks - 1)) == 0) {
+        int sh = __ffs(n_blks) - 1;
+        tile_idx = wid >> sh;
+        blk      = wid & (n_blks - 1);
+    } else {
+        tile_idx = wid / n_blks;
+        blk      = wid % n_blks;
+    }
     int lane = threadIdx.x & 31;
     int gid  = lane >> 2;
     int gth  = lane & 3;
@@ -323,8 +330,15 @@ __global__ void __launch_bounds__(128) k_dequant_s8tc_to_half(
     int n_tiles = (N + 15) >> 4;
     int wid     = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (wid >= n_tiles * n_blks) return;
-    int tile_idx = wid / n_blks;
-    int blk      = wid % n_blks;
+    int tile_idx, blk;
+    if ((n_blks & (n_blks - 1)) == 0) {
+        int sh = __ffs(n_blks) - 1;
+        tile_idx = wid >> sh;
+        blk      = wid & (n_blks - 1);
+    } else {
+        tile_idx = wid / n_blks;
+        blk      = wid % n_blks;
+    }
     int lane = threadIdx.x & 31;
     int gid  = lane >> 2;
     int gth  = lane & 3;
@@ -375,8 +389,15 @@ __global__ void __launch_bounds__(128) k_dequant_s8tc_to_bf16(
     int n_tiles = (N + 15) >> 4;
     int wid     = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (wid >= n_tiles * n_blks) return;
-    int tile_idx = wid / n_blks;
-    int blk      = wid % n_blks;
+    int tile_idx, blk;
+    if ((n_blks & (n_blks - 1)) == 0) {
+        int sh = __ffs(n_blks) - 1;
+        tile_idx = wid >> sh;
+        blk      = wid & (n_blks - 1);
+    } else {
+        tile_idx = wid / n_blks;
+        blk      = wid % n_blks;
+    }
     int lane = threadIdx.x & 31;
     int gid  = lane >> 2;
     int gth  = lane & 3;
@@ -1508,9 +1529,10 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
 
 // 1-Read MoE[8] + Shared Gate Reducer -> BF16 d_block_out[B, 2048] (eliminates 4x redundant reads in HC combine!)
 // Grid: (B), Block: (256 -> 8 contiguous dims/thread!)
+template<bool SH_IS_HALF = false>
 __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
     const float* __restrict__ moe_part8,      // [B, 8, 2048]
-    const __nv_bfloat16* __restrict__ sh_out, // [B, 2048]
+    const __nv_bfloat16* __restrict__ sh_out, // [B, 2048] (or half when SH_IS_HALF)
     const float* __restrict__ sh_gate_raw,    // [B]
     __nv_bfloat16* __restrict__ block_out,    // [B, 2048]
     const int* __restrict__ topk_ids = nullptr // optional [B, 8] (skip pruned slots < 0)
@@ -1519,6 +1541,8 @@ __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
     float sg = sigmoid_f32(sh_gate_raw[b]);
     uint4 sv = reinterpret_cast<const uint4*>(sh_out + (size_t)b * HIDDEN_SIZE)[tid];
     const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    const half2* sh2 = reinterpret_cast<const half2*>(&sv);
+    (void)s2; (void)sh2;
     float mf[8] = {0,0,0,0,0,0,0,0};
     #pragma unroll
     for (int k = 0; k < TOP_K; ++k) {
@@ -1532,7 +1556,13 @@ __global__ void __launch_bounds__(256) k_moe_reduce8_shared_iq(
     __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        float2 fs = __bfloat1622float2(s2[j]);
+        float2 fs;
+        if constexpr (SH_IS_HALF) {
+            float2 fh = __half22float2(sh2[j]);
+            fs = __bfloat1622float2(__floats2bfloat162_rn(fh.x, fh.y));
+        } else {
+            fs = __bfloat1622float2(s2[j]);
+        }
         o2[j] = __floats2bfloat162_rn(mf[2*j+0] + fs.x * sg, mf[2*j+1] + fs.y * sg);
     }
     reinterpret_cast<uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid] = ov;
@@ -3856,8 +3886,9 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
 // 8. Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (10x faster: 53ms -> ~6ms!)
 //    Adapted for GGUF V-reorder (kh = vh & 15) + F32 conv_w/conv_state/ba!
 // ============================================================================
+template<bool IN_IS_HALF = false>
 __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_save_halo_iq(
-    const __nv_bfloat16* __restrict__ qkvz, // [C, 12288]
+    const __nv_bfloat16* __restrict__ qkvz, // [C, 12288] (or half when IN_IS_HALF)
     const float* __restrict__ conv_state,   // [3, 8192] F32
     float* __restrict__ halo,               // [n_chunks + 1, 3, 8192] F32
     int C, int n_chunks
@@ -3865,27 +3896,34 @@ __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_save_halo_iq(
     int slot = blockIdx.y;
     int c = blockIdx.x * 128 + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
+    auto rd_qkv = [&](int p) -> float {
+        if constexpr (IN_IS_HALF) {
+            return __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(qkvz)[(size_t)p * 12288 + c])));
+        } else {
+            return __bfloat162float(qkvz[(size_t)p * 12288 + c]);
+        }
+    };
     if (slot == 0) {
         #pragma unroll
         for (int k = 0; k < 3; ++k) halo[((size_t)0 * 3 + k) * GDN_QKV_DIM + c] = conv_state[(size_t)k * GDN_QKV_DIM + c];
     } else if (slot < n_chunks) {
         int b0 = slot * 64 - 3;
         #pragma unroll
-        for (int k = 0; k < 3; ++k) halo[((size_t)slot * 3 + k) * GDN_QKV_DIM + c] = __bfloat162float(qkvz[(size_t)(b0 + k) * 12288 + c]);
+        for (int k = 0; k < 3; ++k) halo[((size_t)slot * 3 + k) * GDN_QKV_DIM + c] = rd_qkv(b0 + k);
     } else {
         int b0 = C - 3;
         #pragma unroll
         for (int k = 0; k < 3; ++k) {
             int p = b0 + k;
-            float v = (p < 0) ? conv_state[(size_t)(3 + p) * GDN_QKV_DIM + c]
-                              : __bfloat162float(qkvz[(size_t)p * 12288 + c]);
+            float v = (p < 0) ? conv_state[(size_t)(3 + p) * GDN_QKV_DIM + c] : rd_qkv(p);
             halo[((size_t)n_chunks * 3 + k) * GDN_QKV_DIM + c] = v;
         }
     }
 }
 
+template<bool IN_IS_HALF = false>
 __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_silu_par_iq(
-    __nv_bfloat16* __restrict__ qkvz,     // [C, 12288]
+    __nv_bfloat16* __restrict__ qkvz,     // [C, 12288] (in: half when IN_IS_HALF, out[0..8191]: BF16)
     const float* __restrict__ conv_w,     // [8192, 4] F32
     const float* __restrict__ halo,       // [n_chunks + 1, 3, 8192] F32
     float* __restrict__ conv_state,       // [3, 8192] F32
@@ -3894,13 +3932,19 @@ __global__ void __launch_bounds__(128) k_pf_gdn_conv1d_silu_par_iq(
     int ch = blockIdx.y;
     int c  = blockIdx.x * 128 + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
-    float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
+    float w0 = w4.x, w1 = w4.y, w2 = w4.z, w3 = w4.w;
     float h0 = halo[((size_t)ch * 3 + 0) * GDN_QKV_DIM + c];
     float h1 = halo[((size_t)ch * 3 + 1) * GDN_QKV_DIM + c];
     float h2 = halo[((size_t)ch * 3 + 2) * GDN_QKV_DIM + c];
     int b0 = ch * 64, b1 = min(C, b0 + 64);
     for (int b = b0; b < b1; ++b) {
-        float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+        float x;
+        if constexpr (IN_IS_HALF) {
+            x = __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(qkvz)[(size_t)b * 12288 + c])));
+        } else {
+            x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+        }
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
         qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
         h0 = h1; h1 = h2; h2 = x;

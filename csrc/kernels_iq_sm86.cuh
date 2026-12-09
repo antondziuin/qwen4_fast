@@ -1464,9 +1464,10 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj(
 
 // HC Mix Finalize + inline Q8_1 quantization of mixed_out [B, 2048] -> [B, 64]
 // Grid: (B), Block: (256 -> 8 contiguous dims/thread)
+template<bool UP_IS_HALF = false>
 __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8(
     const __nv_bfloat16* __restrict__ normed, // [B, 8192]
-    const __nv_bfloat16* __restrict__ up_out, // [B, 8192]
+    const __nv_bfloat16* __restrict__ up_out, // [B, 8192] (or half when UP_IS_HALF)
     __nv_bfloat16* __restrict__ mixed_out,    // [B, 2048]
     block_q8_1* __restrict__ mixed_q8         // [B, 64]
 ) {
@@ -1479,10 +1480,18 @@ __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8(
         uint4 uv = reinterpret_cast<const uint4*>(up_out + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid];
         const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nv);
         const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+        const half2* uh2 = reinterpret_cast<const half2*>(&uv);
+        (void)u2; (void)uh2;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 fn = __bfloat1622float2(n2[j]);
-            float2 fu = __bfloat1622float2(u2[j]);
+            float2 fu;
+            if constexpr (UP_IS_HALF) {
+                float2 fh = __half22float2(uh2[j]);
+                fu = __bfloat1622float2(__floats2bfloat162_rn(fh.x, fh.y));
+            } else {
+                fu = __bfloat1622float2(u2[j]);
+            }
             acc[2*j+0] = fmaf(sigmoid_f32(fu.x), fn.x, acc[2*j+0]);
             acc[2*j+1] = fmaf(sigmoid_f32(fu.y), fn.y, acc[2*j+1]);
         }
@@ -1528,7 +1537,7 @@ __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8(
 // Grid: (B, 4), Block: (256)
 // Exp 8.1b: Specialized k_hc_combine_cvec_norm_q8_spec<HAS_MOE, HAS_CVEC, HAS_Q8> (strips dead regs/branches across 80 launches/step!)
 // 100% bit-exact 0-DIFF with k_hc_combine_cvec_norm_q8!
-template<bool HAS_MOE, bool HAS_CVEC, bool HAS_Q8>
+template<bool HAS_MOE, bool HAS_CVEC, bool HAS_Q8, bool BLK_IS_HALF = false>
 __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8_spec(
     __nv_bfloat16* __restrict__ hyper_io,
     const __nv_bfloat16* __restrict__ block_out,
@@ -1575,9 +1584,17 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8_spec(
     } else {
         uint4 bv = reinterpret_cast<const uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid];
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        const half2* bh2 = reinterpret_cast<const half2*>(&bv);
+        (void)b2; (void)bh2;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            float2 fb = __bfloat1622float2(b2[j]);
+            float2 fb;
+            if constexpr (BLK_IS_HALF) {
+                float2 fh = __half22float2(bh2[j]);
+                fb = __bfloat1622float2(__floats2bfloat162_rn(fh.x, fh.y));
+            } else {
+                fb = __bfloat1622float2(b2[j]);
+            }
             bf[2*j+0] = fb.x; bf[2*j+1] = fb.y;
         }
     }
@@ -1682,6 +1699,7 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8_spec(
     }
 }
 
+template<bool BLK_IS_HALF = false>
 __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
     __nv_bfloat16* __restrict__ hyper_io,         // [B, 8192]
     const __nv_bfloat16* __restrict__ block_out,  // [B, 2048] (if moe_part8 == nullptr)
@@ -1728,9 +1746,17 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
     } else {
         uint4 bv = reinterpret_cast<const uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid];
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        const half2* bh2 = reinterpret_cast<const half2*>(&bv);
+        (void)b2; (void)bh2;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            float2 fb = __bfloat1622float2(b2[j]);
+            float2 fb;
+            if constexpr (BLK_IS_HALF) {
+                float2 fh = __half22float2(bh2[j]);
+                fb = __bfloat1622float2(__floats2bfloat162_rn(fh.x, fh.y));
+            } else {
+                fb = __bfloat1622float2(b2[j]);
+            }
             bf[2*j+0] = fb.x; bf[2*j+1] = fb.y;
         }
     }
@@ -1839,6 +1865,7 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
 
 // Shared expert SiLU*Up -> inline Q8_1 [B, 16]
 // Grid: (B, 16), Block: (32) -> 1 warp = 32 elems = 1 block_q8_1!
+template<bool GU_IS_HALF = false>
 __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
     const __nv_bfloat16* __restrict__ gate, // [B, 512]
     const __nv_bfloat16* __restrict__ up,   // [B, 512]
@@ -1847,8 +1874,14 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
 ) {
     int b = blockIdx.x, blk = blockIdx.y, lane = threadIdx.x;
     int idx = blk * 32 + lane;
-    float g = __bfloat162float(gate[(size_t)b * 512 + idx]);
-    float u = __bfloat162float(up[(size_t)b * 512 + idx]);
+    float g, u;
+    if constexpr (GU_IS_HALF) {
+        g = __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(gate)[(size_t)b * 512 + idx])));
+        u = __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(up)[(size_t)b * 512 + idx])));
+    } else {
+        g = __bfloat162float(gate[(size_t)b * 512 + idx]);
+        u = __bfloat162float(up[(size_t)b * 512 + idx]);
+    }
     __nv_bfloat16 vb = __float2bfloat16(silu_f32(g) * u);
     if (out_bf16 != nullptr) out_bf16[(size_t)b * 512 + idx] = vb;
     if (out_q8 != nullptr) {
@@ -1869,6 +1902,7 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
 // Phase 7 (Exp 7.4a): Fused Shared-Expert Gate Dot(w, mixed) + SwiGLU(512) + Q8_1 (eliminates 40 launches/step!)
 // Matches k_sh_gate_dot_f32 + k_swiglu_512_to_q8 bit-for-bit -> 100% 0-DIFF!
 // Grid: (B), Block: (256 = 8 warps -> all 256 threads do sh_gate dot, then each warp does 2x32 SwiGLU+Q8_1!)
+template<bool GU_IS_HALF = false>
 __global__ void __launch_bounds__(256) k_swiglu_512_shgate_q8(
     const float* __restrict__ sh_gate_w,     // [2048]
     const __nv_bfloat16* __restrict__ mixed, // [B, 2048]
@@ -1904,8 +1938,14 @@ __global__ void __launch_bounds__(256) k_swiglu_512_shgate_q8(
     for (int sub = 0; sub < 2; ++sub) {
         int blk = wid * 2 + sub;
         int idx = blk * 32 + lane;
-        float g = __bfloat162float(gate[(size_t)b * 512 + idx]);
-        float u = __bfloat162float(up[(size_t)b * 512 + idx]);
+        float g, u;
+        if constexpr (GU_IS_HALF) {
+            g = __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(gate)[(size_t)b * 512 + idx])));
+            u = __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(up)[(size_t)b * 512 + idx])));
+        } else {
+            g = __bfloat162float(gate[(size_t)b * 512 + idx]);
+            u = __bfloat162float(up[(size_t)b * 512 + idx]);
+        }
         __nv_bfloat16 vb = __float2bfloat16(silu_f32(g) * u);
         if (out_bf16 != nullptr) out_bf16[(size_t)b * 512 + idx] = vb;
         if (out_q8 != nullptr) {
@@ -3877,9 +3917,10 @@ __global__ void __launch_bounds__(256) k_gdn_recurrence_v2_iq(
 
 // GDN Per-Head RMSNorm(direct) * SIGMOID(z) -> BF16 + inline Q8_1 [B, 128]!
 // Grid: (B, 32), Block: (128)
+template<bool Z_IS_HALF = false>
 __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
     __nv_bfloat16* __restrict__ y_io,       // [B, 4096]
-    const __nv_bfloat16* __restrict__ qkvz, // [B, 12288] (8192..12287 = z)
+    const __nv_bfloat16* __restrict__ qkvz, // [B, 12288] (8192..12287 = z, BF16 or half when Z_IS_HALF)
     const float* __restrict__ norm_w,       // [128] F32 direct
     block_q8_1* __restrict__ out_q8         // [B, 128]
 ) {
@@ -3887,7 +3928,12 @@ __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
     int hv = blockIdx.y;
     int d  = threadIdx.x;
     float yv = __bfloat162float(y_io[(size_t)b * 4096 + hv * 128 + d]);
-    float zv = __bfloat162float(qkvz[(size_t)b * 12288 + 8192 + hv * 128 + d]);
+    float zv;
+    if constexpr (Z_IS_HALF) {
+        zv = __bfloat162float(__float2bfloat16(__half2float(reinterpret_cast<const half*>(qkvz)[(size_t)b * 12288 + 8192 + hv * 128 + d])));
+    } else {
+        zv = __bfloat162float(qkvz[(size_t)b * 12288 + 8192 + hv * 128 + d]);
+    }
 
     float sq = warp_reduce_sum(yv * yv);
     __shared__ float sm[4];
