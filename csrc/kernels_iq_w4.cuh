@@ -3057,6 +3057,166 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     }
 }
 
+// Phase 7 (Exp 7.3): 1-Launch Warp-Per-Token Fused Router Softmax + Top-8 + 256-Expert Grouping (B = 2..8)
+// Eliminates 40 launches of k_moe_group_tokens_wl + 40 global d_topk_ids round-trips + 120 block barriers!
+// Exact stride-32 warp reduction order matches k_router_topk8_1bar_iq bit-for-bit -> 100% 0-DIFF with B=1!
+// Grid: (1), Block: (256 = 8 warps, 1 warp per token b=0..B-1)
+__global__ void __launch_bounds__(256) k_router_topk8_group_b8_iq(
+    const float* __restrict__ logits, // [B, 256]
+    int B,
+    int* __restrict__ topk_ids,       // [B, 8]
+    float* __restrict__ topk_w,       // [B, 8]
+    int* __restrict__ exp_counts,     // [256]
+    int* __restrict__ exp_offsets,    // [257]
+    int* __restrict__ active_exps,    // [256]
+    int* __restrict__ n_active_out,   // [1]
+    int* __restrict__ sorted_tok,     // [B * 8]
+    int* __restrict__ sorted_slot,    // [B * 8]
+    float topk_thresh = 1.0f,
+    int min_k = 8
+) {
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    __shared__ int s_cnt[256];
+    __shared__ int s_off[257];
+    __shared__ int s_wsum[8];
+    __shared__ int s_act_off[8];
+    __shared__ int s_topk_ids[64];
+
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    if (wid < B) {
+        const float* lp = logits + (size_t)wid * NUM_EXPERTS;
+        float v[8];
+        float wm[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            v[w]  = lp[w * 32 + lane];
+            wm[w] = warp_reduce_max(v[w]);
+        }
+        float gmax = fmaxf(fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3])),
+                           fmaxf(fmaxf(wm[4], wm[5]), fmaxf(wm[6], wm[7])));
+
+        float ev[8];
+        float ws[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            ev[w] = __expf(v[w] - gmax);
+            ws[w] = warp_reduce_sum(ev[w]);
+        }
+        float gsum = (ws[0] + ws[1] + ws[2] + ws[3]) + (ws[4] + ws[5] + ws[6] + ws[7]);
+
+        float prob[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) prob[w] = ev[w] / gsum;
+
+        int   out_id[8];
+        float out_v[8];
+        float wsum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float bv = prob[0];
+            int   bi = lane;
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                int idx = w * 32 + lane;
+                if (prob[w] > bv || (prob[w] == bv && idx < bi)) { bv = prob[w]; bi = idx; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            out_id[k] = bi;
+            out_v[k]  = bv;
+            wsum += bv;
+            if ((bi & 31) == lane) prob[bi >> 5] = -2.0f;
+        }
+
+        if (lane < 8) {
+            int out_e = out_id[lane];
+            float out_w = out_v[lane] / wsum;
+            if (topk_thresh < 1.0f && min_k < 8) {
+                int mk = max(1, min(8, min_k));
+                float target = topk_thresh * wsum;
+                float cum = 0.0f;
+                int kept_k = 8;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    cum += out_v[k];
+                    if (k + 1 >= mk && cum >= target) { kept_k = k + 1; break; }
+                }
+                float kept_sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) if (k < kept_k) kept_sum += out_v[k];
+                if (lane < kept_k) {
+                    out_w = out_v[lane] / kept_sum;
+                } else {
+                    out_e = -1;
+                    out_w = 0.0f;
+                }
+            }
+            topk_ids[(size_t)wid * 8 + lane] = out_e;
+            topk_w  [(size_t)wid * 8 + lane] = out_w;
+            s_topk_ids[wid * 8 + lane]       = out_e;
+            if (out_e >= 0) atomicAdd(&s_cnt[out_e], 1);
+        }
+    }
+    __syncthreads();
+
+    int c = s_cnt[tid];
+    exp_counts[tid] = c;
+
+    int p_c = c;
+    int p_a = (c > 0) ? 1 : 0;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int vc = __shfl_up_sync(0xFFFFFFFFu, p_c, off); if (lane >= off) p_c += vc;
+        int va = __shfl_up_sync(0xFFFFFFFFu, p_a, off); if (lane >= off) p_a += va;
+    }
+    if (lane == 31) { s_wsum[wid] = p_c; s_act_off[wid] = p_a; }
+    __syncthreads();
+
+    if (wid == 0 && lane < 8) {
+        int wc = s_wsum[lane], wa = s_act_off[lane];
+        int tc = wc, ta = wa;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int xc = __shfl_up_sync(0xFFu, tc, off); if (lane >= off) tc += xc;
+            int xa = __shfl_up_sync(0xFFu, ta, off); if (lane >= off) ta += xa;
+        }
+        s_wsum[lane]    = tc - wc;
+        s_act_off[lane] = ta - wa;
+        if (lane == 7) {
+            s_off[256]      = tc;
+            exp_offsets[256]= tc;
+            n_active_out[0] = ta;
+        }
+    }
+    __syncthreads();
+
+    int my_off = s_wsum[wid] + (p_c - c);
+    s_off[tid] = my_off;
+    exp_offsets[tid] = my_off;
+    if (c > 0) {
+        int a_pos = s_act_off[wid] + (p_a - 1);
+        active_exps[a_pos] = tid;
+    }
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    int total = B * TOP_K;
+    if (tid < total) {
+        int e = s_topk_ids[tid];
+        if (e >= 0) {
+            int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
+            sorted_tok[pos]  = tid >> 3;
+            sorted_slot[pos] = tid & 7;
+        }
+    }
+}
+
 // 64-Token Ping-Pong Work-Tile Direct-INT8-TC Prefill MoE Gate+Up (2x less I-quant weight unpacking!)
 // Grid: (384 /*max 64-tok tiles*/, 16), Block: (256)
 template<int GU_TYPE>

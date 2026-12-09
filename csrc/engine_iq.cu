@@ -322,7 +322,8 @@ struct Qwen4IQEngine {
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
     bool  s8tc_pf             = true; // Phase 6/7 (Exp 6.1+6.3a+7.1): software-pipelined prefetch in s8tc & bf16tc kernels
-    bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=16
+    bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=8
+    bool  router_fuse         = true; // Phase 7 (Exp 7.3): fused warp-per-token router topk8+group for B=2..8
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -2353,12 +2354,20 @@ struct Qwen4IQEngine {
             }
             prof_toc(StageProfiler::S_SHARED);
 
-            // MoE Router (F32) -> 1-Barrier Register Top-8 Softmax!
+            // MoE Router (F32) -> 1-Barrier Register Top-8 Softmax (+ Fused Group for B=2..8)!
             prof_tic();
             matmul_iq(lw.moe_router, d_mixed, d_q8_2048, d_router_logits, B, true, false, exact_path);
-            k_router_topk8_1bar_iq<<<B, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, moe_topk_thresh, moe_min_k);
-            if (d_exp_hist != nullptr && !is_verify) {
-                launch_acc_exp_hist(l, B);
+            bool do_router_fuse = (router_fuse && exact_path && B >= 2 && B <= 8 && !(d_exp_hist != nullptr && !is_verify));
+            if (do_router_fuse) {
+                k_router_topk8_group_b8_iq<<<1, 256, 0, stream>>>(
+                    d_router_logits, B, d_topk_ids, d_topk_w,
+                    d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
+                    moe_topk_thresh, moe_min_k);
+            } else {
+                k_router_topk8_1bar_iq<<<B, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, moe_topk_thresh, moe_min_k);
+                if (d_exp_hist != nullptr && !is_verify) {
+                    launch_acc_exp_hist(l, B);
+                }
             }
 
             // MoE Routed Experts (Unified Hot-VRAM / Cold-UVA Pointer Array!)
@@ -2381,11 +2390,13 @@ struct Qwen4IQEngine {
                 }
                 prof_toc(StageProfiler::S_MOE_DOWN);
             } else {
-                bool use_wl = (!exact_path);
-                k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
-                    d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
-                    use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
-                    use_wl ? d_tile_cnt : nullptr, use_wl ? d_n_tiles : nullptr);
+                if (!do_router_fuse) {
+                    bool use_wl = (!exact_path);
+                    k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
+                        d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
+                        use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
+                        use_wl ? d_tile_cnt : nullptr, use_wl ? d_n_tiles : nullptr);
+                }
                 prof_toc(StageProfiler::S_MOE_ROUTE);
                 int max_exp_grid = (B <= 8) ? 64 : ((B <= 16) ? 128 : 256);
                 if (exact_path) {
@@ -3364,7 +3375,8 @@ int main(int argc, char** argv) {
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
     bool  s8tc_pf             = true; // Phase 6/7 (Exp 6.1+6.3a+7.1): software-pipelined prefetch in s8tc & bf16tc kernels
-    bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=16
+    bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=8
+    bool  router_fuse         = true; // Phase 7 (Exp 7.3): fused warp-per-token router topk8+group for B=2..8
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3424,6 +3436,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-qsa-gather")     qsa_gather   = false;
         else if (a == "--no-s8tc-pf")        s8tc_pf      = false;
         else if (a == "--no-moe-dn4")        moe_dn4      = false;
+        else if (a == "--no-router-fuse")    router_fuse  = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3475,6 +3488,7 @@ int main(int argc, char** argv) {
     eng.qsa_gather      = qsa_gather;
     eng.s8tc_pf         = s8tc_pf;
     eng.moe_dn4         = moe_dn4;
+    eng.router_fuse     = router_fuse;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
