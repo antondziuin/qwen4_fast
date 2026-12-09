@@ -2073,12 +2073,32 @@ struct Qwen4IQEngine {
                         }
                         k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
                     } else {
-                        // Wave 4.5: Batched 64-query concurrent QSA indexer (27ms -> ~3ms at B=1024!)
+                        // Wave 4.5 + Exp 6.4b: Batched 64-query concurrent QSA indexer
+                        // When idx_pages spill to Tier-1 RAM (e.g. 256K..1M prefill), gather 1 layer's idx_pages
+                        // ONCE into idle 48 MiB d_pf_W_bf16 (<=33 MiB @ 1M tok) -> 64x less PCIe traffic, 0-DIFF!
+                        int total_idx_g = (pos_ptr == nullptr) ? ((pos_imm + B) >> 2) : 0;
+                        bool gather_idx = (dynamic_ctx && !is_verify && pos_ptr == nullptr && qsa_gather
+                            && kv_mgr.has_any_idx_ram_pages() && d_pf_W_bf16 != nullptr
+                            && total_idx_g > 0 && total_idx_g <= 262144);
+                        int8_t* g_idx_k  = nullptr;
+                        float*  g_idx_sc = nullptr;
+                        if (gather_idx) {
+                            g_idx_k  = reinterpret_cast<int8_t*>(d_pf_W_bf16);
+                            g_idx_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_pf_W_bf16) + 33554432ULL);
+                            int n_ipg = (total_idx_g + IDX_PAGE_GROUPS - 1) >> IDX_PAGE_SHIFT;
+                            k_qsa_gather_idx_pages_iq<<<std::min(256, n_ipg), 256, 0, stream>>>(
+                                kv_mgr.idx_page_ptrs(qi), g_idx_k, g_idx_sc, total_idx_g);
+                        }
                         for (int q0 = 0; q0 < B; q0 += idx_batch) {
                             int qb = std::min(idx_batch, B - q0);
                             int n_q8 = (qb + 7) / 8;
                             int n_sp = (n_q8 >= 4) ? 64 : 128;
-                            if (dynamic_ctx) {
+                            if (gather_idx) {
+                                k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                    g_idx_k, g_idx_sc, d_qsa_scores,
+                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                            } else if (dynamic_ctx) {
                                 k_qsa_idx_score_s8tc_batched_paged<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
                                     d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
                                     kv_mgr.idx_page_ptrs(qi), d_qsa_scores,

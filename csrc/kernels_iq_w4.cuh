@@ -4345,6 +4345,31 @@ __global__ void __launch_bounds__(128) k_df_attn_stage2_q8(
 // ============================================================================
 // 9. Phase 5 (Exp 5.6): QSA Deduplicated RAM-UVA Gather for B=2..8 Sparse (2K..1M!)
 //    Eliminates 8x redundant PCIe zero-copy UVA reads when Tier-1 RAM pages are active!
+// Phase 6 (Exp 6.4b): Gather a single layer's paged idx_pages ONCE from Tier-1 RAM UVA into
+// contiguous VRAM (reusing idle 48 MiB d_pf_W_bf16; 1M tokens = 33.0 MiB!) before batched prefill idx_score.
+// Cuts 512K-1M prefill indexer PCIe reads by 64x (100% bit-exact 0-DIFF!).
+__global__ void __launch_bounds__(256) k_qsa_gather_idx_pages_iq(
+    uint8_t* const* __restrict__ idx_page_ptrs,
+    int8_t* __restrict__ out_k,
+    float* __restrict__ out_sc,
+    int total_groups
+) {
+    int n_pages = (total_groups + IDX_PAGE_GROUPS - 1) >> IDX_PAGE_SHIFT;
+    int tid = threadIdx.x;
+    for (int p = blockIdx.x; p < n_pages; p += gridDim.x) {
+        const uint8_t* pg = idx_page_ptrs[p];
+        int g0 = p << IDX_PAGE_SHIFT;
+        int n_g = min(IDX_PAGE_GROUPS, total_groups - g0);
+        const uint4* src_k = reinterpret_cast<const uint4*>(pg + IDX_PAGE_K_OFF);
+        uint4*       dst_k = reinterpret_cast<uint4*>(out_k + (size_t)g0 * 128);
+        int n_v4 = n_g * 8;
+        for (int i = tid; i < n_v4; i += 256) dst_k[i] = src_k[i];
+        const float* src_s = reinterpret_cast<const float*>(pg + IDX_PAGE_SC_OFF);
+        float*       dst_s = out_sc + (size_t)g0;
+        for (int i = tid; i < n_g; i += 256) dst_s[i] = src_s[i];
+    }
+}
+
 // ============================================================================
 // Phase 5/6 (Exp 5.6 + Exp 6.2): Deduplicated QSA RAM-UVA KV Gather
 //    For B = 2..128 sparse verify AND B = 64..2048 sparse prefill!

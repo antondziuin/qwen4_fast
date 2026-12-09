@@ -421,6 +421,10 @@ public:
         return stats_.ssd_pages_total > 0;
     }
 
+    bool has_any_idx_ram_pages() const {
+        return idx_ram_alloc_bytes_ > 0;
+    }
+
     bool layer_has_ssd_pages(int layer) const {
         return (layer >= 0 && layer < cfg_.num_layers) ? (layer_ssd_count_[layer] > 0) : false;
     }
@@ -1122,7 +1126,7 @@ private:
         if (cfg_.ram_budget_bytes < IDX_PAGE_BYTES || cfg_.vram_budget_bytes < (64ULL << 20)) {
             return 0;
         }
-        return std::min<size_t>(cfg_.vram_budget_bytes / 8ULL, 32ULL << 20);
+        return std::min<size_t>(cfg_.vram_budget_bytes / 6ULL, 96ULL << 20);
     }
 
     void update_kv_vram_cap() {
