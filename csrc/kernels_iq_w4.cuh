@@ -3646,12 +3646,16 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
 }
 
 // Paged Batched QSA Indexer Scorer: Grid (n_splits, n_q8_tiles), 1 page lookup per 8-group tile!
+// Optional Exp 7.4b: when d_use_g != nullptr && *d_use_g != 0, reads gathered contiguous VRAM (g_idx_k, g_idx_sc)!
 __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     const int8_t* __restrict__ idx_q_s8,          // [B, 4, 128]
     const float* __restrict__ idx_q_sc,           // [B, 4]
     uint8_t* const* __restrict__ idx_page_ptrs,   // [max_idx_pages] -> 1024 groups/page
     float* __restrict__ scores_out,               // [B, scores_stride]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int total_B
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int total_B,
+    const int8_t* __restrict__ g_idx_k = nullptr,
+    const float* __restrict__ g_idx_sc = nullptr,
+    const int* __restrict__ d_use_g = nullptr
 ) {
     int q0 = blockIdx.y * 8;
     if (q0 >= total_B) return;
@@ -3663,6 +3667,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     const int8_t* iq = idx_q_s8 + (size_t)q0 * 4 * 128;
     const float*  is = idx_q_sc + (size_t)q0 * 4;
     float*        so = scores_out + (size_t)q0 * scores_stride;
+    const bool use_g = (g_idx_k != nullptr && g_idx_sc != nullptr && d_use_g != nullptr && d_use_g[0] != 0 && n_groups <= 262144);
 
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int gid = lane >> 2, gth = lane & 3;
@@ -3687,10 +3692,19 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     int g_start = (blockIdx.x * 4 + wid) * 8;
     int g_step  = gridDim.x * 32;
     for (int gb = g_start; gb < n_groups; gb += g_step) {
-        const uint8_t* ipg = idx_page_ptrs[gb >> IDX_PAGE_SHIFT];
-        const int8_t*  idx_k_grp_p    = reinterpret_cast<const int8_t*>(ipg + IDX_PAGE_K_OFF);
-        const float*   idx_k_grp_sc_p = reinterpret_cast<const float*>(ipg + IDX_PAGE_SC_OFF);
-        int gloc_base = gb & IDX_PAGE_MASK;
+        const int8_t* idx_k_grp_p;
+        const float*  idx_k_grp_sc_p;
+        int gloc_base;
+        if (use_g) {
+            idx_k_grp_p    = g_idx_k;
+            idx_k_grp_sc_p = g_idx_sc;
+            gloc_base      = gb;
+        } else {
+            const uint8_t* ipg = idx_page_ptrs[gb >> IDX_PAGE_SHIFT];
+            idx_k_grp_p    = reinterpret_cast<const int8_t*>(ipg + IDX_PAGE_K_OFF);
+            idx_k_grp_sc_p = reinterpret_cast<const float*>(ipg + IDX_PAGE_SC_OFF);
+            gloc_base      = gb & IDX_PAGE_MASK;
+        }
         int gn = gb + gid;
         bool valid_g = (gn < n_groups);
         int gloc = gloc_base + gid;
@@ -4575,15 +4589,23 @@ __global__ void __launch_bounds__(128) k_df_attn_stage2_q8(
 // ============================================================================
 // 9. Phase 5 (Exp 5.6): QSA Deduplicated RAM-UVA Gather for B=2..8 Sparse (2K..1M!)
 //    Eliminates 8x redundant PCIe zero-copy UVA reads when Tier-1 RAM pages are active!
-// Phase 6 (Exp 6.4b): Gather a single layer's paged idx_pages ONCE from Tier-1 RAM UVA into
-// contiguous VRAM (reusing idle 48 MiB d_pf_W_bf16; 1M tokens = 33.0 MiB!) before batched prefill idx_score.
-// Cuts 512K-1M prefill indexer PCIe reads by 64x (100% bit-exact 0-DIFF!).
+// Phase 6/7 (Exp 6.4b + Exp 7.4b): Gather a single layer's paged idx_pages ONCE from Tier-1 RAM UVA into
+// contiguous VRAM (reusing idle 48 MiB d_pf_W_bf16; 1M tokens = 33.0 MiB!) before batched idx_score.
+// Works both in prefill (total_groups_imm > 0) AND inside CUDA Graphs (d_base_pos != nullptr, d_enable != nullptr)!
 __global__ void __launch_bounds__(256) k_qsa_gather_idx_pages_iq(
     uint8_t* const* __restrict__ idx_page_ptrs,
     int8_t* __restrict__ out_k,
     float* __restrict__ out_sc,
-    int total_groups
+    int total_groups_imm,
+    const int* __restrict__ d_base_pos = nullptr,
+    int pos_imm_plus_B = 0,
+    const int* __restrict__ d_enable = nullptr
 ) {
+    if (d_enable != nullptr && d_enable[0] == 0) return;
+    int total_groups = (total_groups_imm > 0)
+        ? total_groups_imm
+        : ((((d_base_pos != nullptr) ? d_base_pos[0] : 0) + pos_imm_plus_B) >> 2);
+    if (total_groups <= 0 || total_groups > 262144) return;
     int n_pages = (total_groups + IDX_PAGE_GROUPS - 1) >> IDX_PAGE_SHIFT;
     int tid = threadIdx.x;
     for (int p = blockIdx.x; p < n_pages; p += gridDim.x) {

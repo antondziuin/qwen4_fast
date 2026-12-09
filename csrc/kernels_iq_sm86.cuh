@@ -1710,6 +1710,64 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
     }
 }
 
+// Phase 7 (Exp 7.4a): Fused Shared-Expert Gate Dot(w, mixed) + SwiGLU(512) + Q8_1 (eliminates 40 launches/step!)
+// Matches k_sh_gate_dot_f32 + k_swiglu_512_to_q8 bit-for-bit -> 100% 0-DIFF!
+// Grid: (B), Block: (256 = 8 warps -> all 256 threads do sh_gate dot, then each warp does 2x32 SwiGLU+Q8_1!)
+__global__ void __launch_bounds__(256) k_swiglu_512_shgate_q8(
+    const float* __restrict__ sh_gate_w,     // [2048]
+    const __nv_bfloat16* __restrict__ mixed, // [B, 2048]
+    float* __restrict__ sh_gate_out,         // [B]
+    const __nv_bfloat16* __restrict__ gate,  // [B, 512]
+    const __nv_bfloat16* __restrict__ up,    // [B, 512]
+    __nv_bfloat16* __restrict__ out_bf16,    // [B, 512] (optional)
+    block_q8_1* __restrict__ out_q8          // [B, 16]  (optional)
+) {
+    int b = blockIdx.x, tid = threadIdx.x;
+    // Part 1: exact bit-identical k_sh_gate_dot_f32
+    uint4 xv = reinterpret_cast<const uint4*>(mixed + (size_t)b * HIDDEN_SIZE)[tid];
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    float4 w0 = reinterpret_cast<const float4*>(sh_gate_w)[tid * 2 + 0];
+    float4 w1 = reinterpret_cast<const float4*>(sh_gate_w)[tid * 2 + 1];
+    float2 f0 = __bfloat1622float2(x2[0]), f1 = __bfloat1622float2(x2[1]);
+    float2 f2 = __bfloat1622float2(x2[2]), f3 = __bfloat1622float2(x2[3]);
+    float dp = fmaf(w0.x, f0.x, fmaf(w0.y, f0.y, fmaf(w0.z, f1.x, fmaf(w0.w, f1.y,
+               fmaf(w1.x, f2.x, fmaf(w1.y, f2.y, fmaf(w1.z, f3.x, w1.w * f3.y)))))));
+    dp = warp_reduce_sum(dp);
+    __shared__ float sm[8];
+    int wid = tid >> 5, lane = tid & 31;
+    if (lane == 0) sm[wid] = dp;
+    __syncthreads();
+    if (tid < 8) {
+        float v = sm[tid];
+        v += __shfl_xor_sync(0xFFu, v, 4); v += __shfl_xor_sync(0xFFu, v, 2); v += __shfl_xor_sync(0xFFu, v, 1);
+        if (tid == 0) sh_gate_out[b] = v;
+    }
+
+    // Part 2: exact bit-identical k_swiglu_512_to_q8 (each of 8 warps handles 2 blocks of 32 = 512 total!)
+    #pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        int blk = wid * 2 + sub;
+        int idx = blk * 32 + lane;
+        float g = __bfloat162float(gate[(size_t)b * 512 + idx]);
+        float u = __bfloat162float(up[(size_t)b * 512 + idx]);
+        __nv_bfloat16 vb = __float2bfloat16(silu_f32(g) * u);
+        if (out_bf16 != nullptr) out_bf16[(size_t)b * 512 + idx] = vb;
+        if (out_q8 != nullptr) {
+            float v = __bfloat162float(vb);
+            float amax = warp_reduce_max(fabsf(v));
+            float d = amax * (1.0f / 127.0f);
+            int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
+            q = max(-127, min(127, q));
+            int sum_q = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            block_q8_1* dst = out_q8 + (size_t)b * 16 + blk;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+        }
+    }
+}
+
 // Phase 3A: Compact Tree Metadata for zero-extra-graph adaptive tree verification (T <= 8)
 struct alignas(16) TreeMeta {
     int8_t   parent[16];     // parent node index in [0..15], or -1 for root (node 0)
