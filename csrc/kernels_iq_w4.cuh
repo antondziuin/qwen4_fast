@@ -1393,9 +1393,10 @@ __global__ void __launch_bounds__(256) k_moe_down_t1_v2(
     }
 }
 
-// Exp 2.4: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
+// Exp 2.4 + Exp 7.2a: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
+// MAX4=true removes the register-bloating <8> template branch & halves s_inter SMEM -> higher sm_120 occupancy!
 // Grid: (max_exp_grid, 128 /*2048/16*/), Block: (256 -> 16 rows/block, 16 lanes/row)
-template<int DN_TYPE>
+template<int DN_TYPE, bool MAX4 = false>
 __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -1423,16 +1424,24 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
     int sub8 = lane & 7;
     int kbx  = lane >> 3;
 
-    __shared__ block_q8_1 s_inter[8][16]; // 4.6 KB
-    __shared__ int   s_tok[8];
-    __shared__ int   s_slot[8];
-    __shared__ float s_w[8];
+    constexpr int CH = MAX4 ? 4 : 8;
+    __shared__ block_q8_1 s_inter[CH][16];
+    __shared__ int   s_tok[CH];
+    __shared__ int   s_slot[CH];
+    __shared__ float s_w[CH];
 
-    for (int chunk = 0; chunk < cnt; chunk += 8) {
-        int m = min(8, cnt - chunk);
-        if (threadIdx.x < m * 16) {
-            int t = threadIdx.x >> 4, b = threadIdx.x & 15;
-            s_inter[t][b] = inter_q8[(size_t)(start + chunk + t) * 16 + b];
+    for (int chunk = 0; chunk < cnt; chunk += CH) {
+        int m = min(CH, cnt - chunk);
+        if constexpr (MAX4) {
+            const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(inter_q8 + (size_t)(start + chunk) * 16);
+            uint32_t*       dst_u32 = reinterpret_cast<uint32_t*>(&s_inter[0][0]);
+            int n_u32 = m * 16 * (int)(sizeof(block_q8_1) / sizeof(uint32_t));
+            for (int i = threadIdx.x; i < n_u32; i += 256) dst_u32[i] = src_u32[i];
+        } else {
+            if (threadIdx.x < m * 16) {
+                int t = threadIdx.x >> 4, b = threadIdx.x & 15;
+                s_inter[t][b] = inter_q8[(size_t)(start + chunk + t) * 16 + b];
+            }
         }
         if (threadIdx.x < m) {
             int pos = start + chunk + threadIdx.x;
@@ -1465,7 +1474,7 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
                     s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
                     if (lane == 0) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
                 }
-            } else if (m <= 4) {
+            } else if (MAX4 || m <= 4) {
                 float acc[4] = {0,0,0,0};
                 dot256_sub8_typed<DN_TYPE, 4>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
                 #pragma unroll
@@ -1478,20 +1487,22 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
                     if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
                 }
             } else {
-                float acc[8] = {0,0,0,0,0,0,0,0};
-                dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
-                #pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    float s = acc[t];
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
-                    if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                if constexpr (!MAX4) {
+                    float acc[8] = {0,0,0,0,0,0,0,0};
+                    dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        float s = acc[t];
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                        if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                    }
                 }
             }
         }
-        if (chunk + 8 < cnt) __syncthreads();
+        if (chunk + CH < cnt) __syncthreads();
     }
 }
 

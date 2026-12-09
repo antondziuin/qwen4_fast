@@ -321,7 +321,8 @@ struct Qwen4IQEngine {
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
-    bool  s8tc_pf             = true; // Phase 6 (Exp 6.1): software-pipelined prefetch in s8tc_packed_16r_sk4 & HC sk4x8
+    bool  s8tc_pf             = true; // Phase 6/7 (Exp 6.1+6.3a+7.1): software-pipelined prefetch in s8tc & bf16tc kernels
+    bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=16
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -2408,9 +2409,15 @@ struct Qwen4IQEngine {
                     prof_toc(StageProfiler::S_MOE_GU);
                     prof_tic();
                     if (moe_v2) {
-                        #define CALL_MOE_DN_GRP2(GT) k_moe_down_grouped_v2<GT><<<dim3(max_exp_grid, 128), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
-                        DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP2);
-                        #undef CALL_MOE_DN_GRP2
+                        if (moe_dn4 && B <= 8) {
+                            #define CALL_MOE_DN_GRP2M4(GT) k_moe_down_grouped_v2<GT, true><<<dim3(max_exp_grid, 128), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                            DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP2M4);
+                            #undef CALL_MOE_DN_GRP2M4
+                        } else {
+                            #define CALL_MOE_DN_GRP2(GT) k_moe_down_grouped_v2<GT, false><<<dim3(max_exp_grid, 128), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                            DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP2);
+                            #undef CALL_MOE_DN_GRP2
+                        }
                     } else {
                         #define CALL_MOE_DN_GRP(GT) k_moe_down_grouped<GT><<<dim3(max_exp_grid, 256), 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
                         DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
@@ -3356,7 +3363,8 @@ int main(int argc, char** argv) {
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
-    bool  s8tc_pf             = true; // Phase 6 (Exp 6.1): software-pipelined prefetch in s8tc_packed_16r_sk4 & HC sk4x8
+    bool  s8tc_pf             = true; // Phase 6/7 (Exp 6.1+6.3a+7.1): software-pipelined prefetch in s8tc & bf16tc kernels
+    bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=16
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3415,6 +3423,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-df-conv-fuse")   df_conv_fuse = false;
         else if (a == "--no-qsa-gather")     qsa_gather   = false;
         else if (a == "--no-s8tc-pf")        s8tc_pf      = false;
+        else if (a == "--no-moe-dn4")        moe_dn4      = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3465,6 +3474,7 @@ int main(int argc, char** argv) {
     eng.df_conv_fuse    = df_conv_fuse;
     eng.qsa_gather      = qsa_gather;
     eng.s8tc_pf         = s8tc_pf;
+    eng.moe_dn4         = moe_dn4;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);

@@ -2059,7 +2059,17 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __shared__ int s_topk[GRP_BUDGET];
 
     float lmax = 0.0f;
-    for (int i = tid; i < valid_g; i += 512) lmax = fmaxf(lmax, sc[i]);
+    const bool aligned4 = ((((uintptr_t)sc) & 15u) == 0);
+    const int vg4 = aligned4 ? (valid_g >> 2) : 0;
+    const int tail0 = vg4 << 2;
+    if (aligned4) {
+        const float4* sc4 = reinterpret_cast<const float4*>(sc);
+        for (int i = tid; i < vg4; i += 512) {
+            float4 v = sc4[i];
+            lmax = fmaxf(lmax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+    }
+    for (int i = tail0 + tid; i < valid_g; i += 512) lmax = fmaxf(lmax, sc[i]);
     lmax = warp_reduce_max(lmax);
     if ((tid & 31) == 0) s_max[tid >> 5] = lmax;
     if (tid < 256) s_hist[tid] = 0;
@@ -2075,7 +2085,17 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __syncthreads();
 
     float scale = s_scale;
-    for (int i = tid; i < valid_g; i += 512) {
+    if (aligned4) {
+        const float4* sc4 = reinterpret_cast<const float4*>(sc);
+        for (int i = tid; i < vg4; i += 512) {
+            float4 v = sc4[i];
+            if (v.x > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v.x * scale)))], 1u);
+            if (v.y > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v.y * scale)))], 1u);
+            if (v.z > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v.z * scale)))], 1u);
+            if (v.w > 0.0f) atomicAdd(&s_hist[min(255, max(1, (int)(v.w * scale)))], 1u);
+        }
+    }
+    for (int i = tail0 + tid; i < valid_g; i += 512) {
         float v = sc[i];
         if (v > 0.0f) {
             int bin = min(255, max(1, (int)(v * scale)));
@@ -2096,7 +2116,30 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __syncthreads();
 
     int tb = s_thresh_bin;
-    for (int i = tid; i < valid_g; i += 512) {
+    if (aligned4) {
+        const float4* sc4 = reinterpret_cast<const float4*>(sc);
+        for (int i = tid; i < vg4; i += 512) {
+            float4 v = sc4[i];
+            int idx0 = i << 2;
+            if (v.x > 0.0f && min(255, max(1, (int)(v.x * scale))) > tb) {
+                unsigned int pos = atomicAdd(&s_cnt, 1u);
+                if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = idx0;
+            }
+            if (v.y > 0.0f && min(255, max(1, (int)(v.y * scale))) > tb) {
+                unsigned int pos = atomicAdd(&s_cnt, 1u);
+                if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = idx0 + 1;
+            }
+            if (v.z > 0.0f && min(255, max(1, (int)(v.z * scale))) > tb) {
+                unsigned int pos = atomicAdd(&s_cnt, 1u);
+                if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = idx0 + 2;
+            }
+            if (v.w > 0.0f && min(255, max(1, (int)(v.w * scale))) > tb) {
+                unsigned int pos = atomicAdd(&s_cnt, 1u);
+                if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = idx0 + 3;
+            }
+        }
+    }
+    for (int i = tail0 + tid; i < valid_g; i += 512) {
         float v = sc[i];
         int bin = (v > 0.0f) ? min(255, max(1, (int)(v * scale))) : 0;
         if (bin > tb) {
@@ -2105,7 +2148,7 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
         }
     }
     __syncthreads();
-    // Wave 3: 512-thread parallel deterministic fill for bin == tb (5 us even at 1M tokens!)
+    // Wave 3 + Exp 7.2b: 512-thread parallel deterministic fill for bin == tb (skip empty tiles in 1 barrier!)
     __shared__ unsigned int s_wcnt[16];
     __shared__ unsigned int s_woff[16];
     for (int base = 0; base < valid_g && s_cnt < (unsigned int)GRP_BUDGET; base += 512) {
@@ -2119,9 +2162,10 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
         unsigned int m = __ballot_sync(0xFFFFFFFFu, hit);
         int wid = tid >> 5, lane = tid & 31;
         if (lane == 0) s_wcnt[wid] = __popc(m);
-        __syncthreads();
+        if (!__syncthreads_or(hit ? 1 : 0)) continue;
         if (tid == 0) {
             unsigned int cur = s_cnt;
+            #pragma unroll
             for (int w = 0; w < 16; ++w) { s_woff[w] = cur; cur += s_wcnt[w]; }
             s_cnt = cur;
         }
@@ -2130,8 +2174,8 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
             unsigned int pos = s_woff[wid] + __popc(m & ((1u << lane) - 1u));
             if (pos < (unsigned int)GRP_BUDGET) s_topk[pos] = i;
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     // Wave 3: 9-stage bitonic sort of s_topk[512] -> 100% DETERMINISTIC 0-diff sparse parity + ascending L2 locality!
     for (int k = 2; k <= GRP_BUDGET; k <<= 1) {
