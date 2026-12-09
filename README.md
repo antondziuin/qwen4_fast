@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ### Why `qwen4_fast`?
 
 - **100% Bit-Exact `0`-Diff Speculation:** Native 5-layer `DFlash2` block-diffusion drafting + `SamLookup` Suffix Automaton burst editing (`14.07×` edit accept on Mac, up to `52.8×` on CUDA), plus mathematically exact speculative sampling (`temperature`, `top_p`, `top_k`, `seed`).
-- **One Repo, Every Consumer Tier:** Blackwell `NVFP4+MXFP6` with bit-exact BF16 `lm_head` (`32 GB`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM, `95.1%` HE-164 @ `560 tok/s` on RTX 3090), zero-spill calibrated `GSQ-RCO-IQ3_XXS` on `12–16 GB` GPUs, and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
+- **One Repo, Every Consumer Tier (8 GB to 48 GB + Mac):** Blackwell `NVFP4+MXFP6` with exact BF16 `lm_head` (`32 GB`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM), zero-spill calibrated `GSQ-RCO-IQ3_XXS` on `12–16 GB` and **`8 GB`** GPUs (Wave 12.5 hybrid CPU AVX2+PCIe cold-expert co-execution hitting `154.4–176.4 tok/s` on RTX 3070 8 GB), and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
 - **Up to `1M` Context on a Single Card:** Native **QSA Top-2048 Sparse Attention** keeps `30/40` Gated DeltaNet layers fixed-state in FP32 and compresses the `10` KV layers (`BF16` / `FP8` / `INT8` / `INT4`) with 100% 50%-depth Needle-in-a-Haystack retrieval.
 - **Built for Daily Local Coding:** `<1s` warm background daemon, localhost-only by default, persistent Bearer auth + Tailscale QR for mobile PWA, and non-destructive setup for OpenCode, Claude Code, Codex CLI, Pi, Hermes, and Cline.
 
@@ -51,11 +51,15 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ---
 
 <p align="center">
-  <img src="assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B Home GPU Decode Speed vs Stock llama.cpp" width="100%" />
+  <img src="assets/qwen4_fast_a2a_strata.gif" alt="5-Card Apples-to-Apples vs Official Strata v0.2.29 — Same Weights, Same Machine (v0.3.1)" width="100%" />
 </p>
 
 <p align="center">
   <img src="assets/a2a_rtx3090_code_1x.gif" alt="qwen4_fast vs Strata v0.2.29 — 1.0x real-time side-by-side coding on 1x RTX 3090 (identical UD-IQ4_XS weights)" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B Home GPU &amp; Apple Silicon Decode Speed vs Stock llama.cpp" width="100%" />
 </p>
 
 <details>
@@ -69,6 +73,59 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ---
 
 ## Speed
+
+### 5-Card Apples-to-Apples vs Official `Strata v0.2.29` (Same Quant, Same Machine)
+
+Measured head-to-head on the exact same physical machine, GPU, quantization tier (`GSQ-RCO-IQ3_XXS` on 8/12 GB; `UD-IQ4_XS` on 24/32 GB), context window (`32K` on 8 GB, `64K` on 12–32 GB), and INT8 KV cache. `qwen4_fast_iq` ran `--mode hybrid` (`DFlash2` `df_vocab=98304`, default `df_conf=0.0` + `SamLookup` Suffix Automaton burst verify up to `T=128` on 24–32 GB / `T=8` on 8–12 GB) with **`128/128 (0-DIFF PASS)`** parity on every card; `Strata v0.2.29` (engine `0.1.77`) ran official `--draft dflash2 --draft-fallback none --spec 6 --draft-conf 0.35` (`106,299` draft vocab) with all default per-arch speed switches ON.
+
+#### Official `standard-v1` Protocol (`reasoning_effort=xhigh`, `temp=1.0`, manifest `e75eff8b9fee`)
+
+Both engines tokenized `standard-v1` identically (`48 / 4,064 / 16,358` perf tokens; `53 / 61 / 56 / 42` sanity instruction tokens) and tied **`53/60` vs `53/60`** on sanity across all 5 cards (`20/20` tool calls passed on both).
+
+| GPU *(Power, Host CPU)* | Quant & Ctx | Short Decode (`q4f` vs `Strata`) | Short TTFT | 4K Decode | 16K Decode | 16K Prefill | 16K Total Wall | Sanity | Raw Receipts |
+|---|---|---|---:|---|---|---:|---:|:---:|---|
+| **RTX 3070 8 GB** *(300 W, EPYC 7302P 16c)* | `IQ3_XXS`, `32K` | **154.4** vs 128.2 (**+20.5%**) | **0.162s** vs 0.410s | **140.2** vs 136.1 (+3.0%) | **142.3** vs 132.0 (+7.8%) | 2,875 vs **3,210** | 9.27s vs **8.96s** | 11/12 vs 11/12 | [`a2a_8gb_rtx3070`](benchmarks/a2a_8gb_rtx3070_iq3xxs/) |
+| **RTX 4070 12 GB** *(200 W, EPYC 7F52 16c)* | `IQ3_XXS`, `64K` | **231.7** vs 217.9 (+6.3%) | **0.070s** vs 0.209s | **209.7** vs 209.5 (+0.1%) | **205.0** vs 192.4 (+6.5%) | 4,152 vs **4,433** | 6.45s vs **6.33s** | **10/12** vs 9/12 | [`a2a_12gb_rtx4070`](benchmarks/a2a_12gb_rtx4070_iq3xxs/) |
+| **RTX 3090 24 GB** *(335 W, EPYC 7532 32c)* | `UD-IQ4_XS`, `64K` | **380.6** vs 299.7 (**+27.0%**) | **0.029s** vs 0.172s | **308.8** vs 246.7 (**+25.2%**) | **313.9** vs 234.0 (**+34.2%**) | **5,675** vs 4,931 | **4.54s** vs 5.46s | 10/12 vs **11/12** | [`a2a_rtx3090`](benchmarks/a2a_rtx3090_ud_iq4xs/) |
+| **RTX 4090 24 GB** *(300 W, EPYC 9654 96c)* | `UD-IQ4_XS`, `64K` | **446.8** vs 399.2 (**+11.9%**) | **0.019s** vs 0.100s | **362.9** vs 337.5 (+7.5%) | **368.9** vs 342.3 (+7.8%) | **11,273** vs 9,209 | **2.84s** vs 3.28s | 11/12 vs 11/12 | [`a2a_rtx4090`](benchmarks/a2a_rtx4090_ud_iq4xs/) |
+| **RTX 5090 32 GB** *(450 W, EPYC 7C13 64c)* | `UD-IQ4_XS`, `64K` | 495.7 vs **496.1** (-0.1%) | **0.016s** vs 0.183s | **469.7** vs 443.6 (+5.9%) | **443.2** vs 424.6 (+4.4%) | **14,808** vs 11,539 | **2.26s** vs 2.64s | 11/12 vs 11/12 | [`a2a_rtx5090`](benchmarks/a2a_rtx5090_ud_iq4xs/) |
+
+#### Cold 16-Prompt Apples-to-Apples Suite (`micro` overall, `macro` in parens, `tok/s`)
+
+| GPU | Mode | Overall (`q4f` vs `Strata`) | Prose | Code | JSON | Edit | Long 8K–18K | Long Prefill | VRAM (`q4f` vs `Strata`) |
+|---|---|---|---|---|---|---|---|---|---|
+| **RTX 3070 8 GB** | Greedy / Sample | **176.4** vs 160.6 (**+9.9%**) · **167.8** vs 149.6 (**+12.2%**) | **142.3** / **135.5** vs 139.7 / 121.1 | **191.1** / **181.1** vs 164.5 / 156.8 | **190.8** / **177.1** vs 174.3 / 165.6 | **242.9** / **241.8** vs 193.2 / 185.8 | **169.7** (+7.2%) · **159.7** (+4.1%) | 2,702 vs **3,131** | 7,791 vs **7,169** MiB |
+| **RTX 4070 12 GB** | Greedy / Sample | **271.1** vs 248.8 (**+9.0%**) · **260.1** vs 235.8 (**+10.3%**) | **208.9** / **198.4** vs 194.1 / 177.2 | **293.2** / **264.6** vs 268.4 / 234.1 | **306.5** / **297.3** vs 274.5 / 270.1 | **374.1** / **386.1** vs 341.1 / 335.8 | **271.6** (+9.2%) · **268.9** (+3.0%) | 4,058 vs **4,213** | 11,746 vs **11,282** MiB |
+| **RTX 3090 24 GB** | Greedy / Sample | **428.0** vs 313.5 (**+36.5%**) · **416.9** vs 296.5 (**+40.6%**) | **310.1** / **299.6** vs 256.4 / 242.5 | **464.5** / **440.5** vs 316.1 / 297.5 | **482.7** / **462.6** vs 356.9 / 350.7 | **853.8** / **973.8** vs 424.7 / 399.9 | **404.2** (+29.1%) · **391.7** (+33.3%) | **5,558** vs 4,834 | 21,637 vs **21,059** MiB |
+| **RTX 4090 24 GB** | Greedy / Sample | **524.7** vs 453.9 (**+15.6%**) · **497.1** vs 419.6 (**+18.5%**) | **379.6** / **370.5** vs 344.5 / 316.1 | **537.2** / **486.4** vs 467.0 / 420.4 | **612.3** / **592.2** vs 549.9 / 522.3 | **1,101.6** / **1,128.0** vs 625.4 / 595.2 | **509.6** (+7.9%) · **470.2** (+6.4%) | **11,112** vs 8,912 | 21,544 vs **21,152** MiB |
+| **RTX 5090 32 GB** | Greedy / Sample | **589.7** vs 570.2 (+3.4%) · **565.4** vs 525.4 (+7.6%) | 425.4 / **411.5** vs **445.5** / 400.8 | **575.6** / **598.2** vs 566.2 / 526.5 | 661.7 / 658.6 vs **707.4** / **661.7** | **1,295.6** / **1,084.1** vs 764.5 / 750.2 | **604.0** (+1.2%) · 542.1 (-0.3%) | **14,562** vs 11,344 | 22,486 vs **21,664** MiB |
+
+<details>
+<summary><b>Honest Blackwell-only comparison: <code>Basalt v0.7.2</code> (<code>NVFP4</code>) vs <code>qwen4_fast</code> (<code>sm_120a</code> <code>--fp4</code> / <code>--fp6</code>) on RTX 5090 575 W + full disclosures</b></summary>
+
+Measured on the exact same **RTX 5090 32 GB (575 W, Ryzen 9 7945HX, PCIe Gen5 x16, CUDA 13.0 / `V13.0.88`)**. Raw receipts: [`benchmarks/a2a_rtx5090_nvfp4_vs_basalt/`](benchmarks/a2a_rtx5090_nvfp4_vs_basalt/).
+
+<p align="center">
+  <img src="assets/chart_engine_comparison.png" alt="Honest RTX 5090 575 W Benchmark: Basalt v0.7.2 NVFP4 vs qwen4_fast --fp4 and --fp6" width="100%" />
+</p>
+
+| Metric | `Basalt v0.7.2` (`NVFP4`, `10.7 GiB` PLE) | `qwen4_fast --fp4` (`NVFP4`, `19.07 GiB` PLE) | `qwen4_fast --fp6` (`MXFP6` + exact BF16 `lm_head`) |
+|---|---|---|---|
+| **16P Cold Greedy (micro / macro)** | **727.5** / **789.1** tok/s | 669.3 / 733.2 tok/s | 634.3 / 681.2 tok/s |
+| **16P Cold Sample (micro / macro)** | **708.9** / **760.5** tok/s | 626.7 / 687.0 tok/s | 599.0 / 643.6 tok/s |
+| **16P Greedy Edit / Sample Edit** | 1,092.6 / **1,093.5** tok/s | **1,186.1** (+8.6%) / 1,080.5 tok/s | 971.5 / 947.4 tok/s |
+| **`standard-v1` Short Decode / TTFT / Total** | **574.4** / 0.119s / 1.01s | 562.7 / **0.022s** (5.4×) / **0.93s** | 559.9 / **0.022s** / 0.94s |
+| **`standard-v1` 16K Decode / Prefill / Total** | **526.0** / **37,088** / **1.42s** | 403.0 / 15,004 / 2.36s | 439.2 / 14,136 / 2.32s |
+| **`standard-v1` Sanity** | 9/12 | 9/12 | **10/12** |
+| **10,240-tok 5-File Feature Build (13K prompt)** | **12.14s** (**21.0 GiB**) | 15.45s (25.9 GiB) | 16.59s (26.6 GiB) |
+| **Idle Server VRAM** | **20.8 GiB** (`21,256 MiB`) | 25.9 GiB (`26,550 MiB`) | 26.6 GiB (`27,200 MiB`) |
+
+- **Honest framing:** Basalt v0.7.2 leads on Blackwell-only NVFP4 35K prefill, overall 5090 NVFP4 decode (`708.9–727.5` vs `626.7–669.3` tok/s), sample Edit, 10K generation (`12.14s` vs `15.45s`), and lower VRAM (`20.8` vs `25.9 GiB` idle). `qwen4_fast` leads on short-prompt TTFT (`0.022s` vs `0.119s`, `5.4×` faster) & short total latency (`0.93s` vs `1.01s`), greedy Edit (`+8.6%`), `--fp6` sanity (`10/12` vs `9/12`) & exact BF16 `lm_head`, and cross-generation NVIDIA (`sm_80..sm_120a`) + Apple Silicon Metal 3.1 support.
+- **Full methodology disclosures** (Shard 1 SHA-256 hashes, PLE Shard 2 sizes, `ADAPT_FETCH` on Strata ≤16 GB, `--kv-resident`, `RLIMIT_MEMLOCK=0`, `3070` 125 GiB host RAM, `cuobjdump`/`ptxas` spill audit): see **[`docs/BENCHMARKS.md#2-5-card-apples-to-apples-vs-strata-v0229--blackwell-basalt-v072-v031`](docs/BENCHMARKS.md)**.
+
+</details>
+
+### Full Multi-Device Matrix vs Stock `llama.cpp`
 
 Directly measured on physical hardware (single-stream deterministic greedy `temp=0`, **100% `0`-diff** speculative parity vs `nospec`, identical `chenwainuo/Qwen4-35B-A3B-qwen4_fast` weights). Stock `llama.cpp` (`aa16847` CUDA / `9ccc71b` Metal) compiled and run on the exact same machine (`-fa 1`, `-ngl 99` on ≥16 GB, max fitting `-ngl 30` on 12 GB).
 
@@ -86,6 +143,8 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 | **RTX 5060 Ti** | 16 GB | `IQ3_XXS` | 106 | **402** | 490 | 3,543 | **4.2×** | 89.0% |
 | **RTX 3080 Ti** | 12 GB | `IQ3_XXS` | 114 | **307** | 364 | 1,421 | **30.7×** | 91.5% |
 | **RTX 5070** | 12 GB | `IQ3_XXS` | 65 | **221** | 274 | 1,219 | **7.0×** | 92.7% |
+| **RTX 4070** *(Wave 12.5 A2A)* | 12 GB | `IQ3_XXS` | 116 | **465** *(271 16P)* | 386 | 4,207 | **1.55×** *(vs Strata HE)* | 91.5% |
+| **RTX 3070** *(Wave 12.5 A2A)* | 8 GB | `IQ3_XXS` | 71 | **176** *(16P greedy)* | 243 | 2,896 | **+9.9%–+20.5%** *(vs Strata)* | — |
 | **RTX 3060** | 12 GB | `IQ3_XXS` | 55 | **178** | 203 | 811 | **155×\*** | 91.5% |
 | **Apple M2 Pro** *(Metal 3.1 W12/13)* | 16 GB Unified | `IQ3_XXS` | **19.4** *(W13)* | **56.6** *(W12)* | **69.8** | **214.4** *(pp8192)* | **4.3×** *(6.8× Metal)* | 91.5% |
 
@@ -96,9 +155,26 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 
 ## Quality & KLD
 
+<p align="center">
+  <img src="assets/chart_vram_accuracy.png" alt="Head-to-Head Accuracy vs Strata v0.2.29 and Standalone qwen4_fast Dual-Track KLD vs BF16" width="100%" />
+</p>
+
+### Head-to-Head Accuracy vs `Strata v0.2.29` (Same Quant, Same Machine, `temp=0.0`)
+
+| Benchmark | Hardware & Quant | `qwen4_fast_iq` | `Strata v0.2.29` | Δ & Wall-Clock |
+|---|---|---|---|---|
+| **HumanEval-164** (`enable_thinking=False`) | RTX 4070 12 GB, `IQ3_XXS` | 150/164 (91.46%) @ **464.8 tok/s** (**80.2s**) | 150/164 (91.46%) @ 368.5 tok/s (124.1s) | Exact **0.00%** tie · **1.55×** faster (`-35.4%` wall) |
+| **HumanEval-164** (`enable_thinking=False`) | RTX 5090 450 W, `UD-IQ4_XS` | 150/164 (91.46%) @ **1,368.9 tok/s** (**26.0s**) | **151/164 (92.07%)** @ 855.3 tok/s (57.1s) | `-0.61%` (1 prob) · **2.20×** faster (`-54.5%` wall) |
+| **GSM8K-200** (`enable_thinking=False`) | RTX 5090 450 W, `UD-IQ4_XS` | 192/200 (96.00%) @ **711.0 tok/s** (**66.5s**) | **193/200 (96.50%)** @ 680.6 tok/s (91.9s) | `-0.50%` (1 prob) · **1.38×** faster (`-27.6%` wall) |
+| **LiveCodeBench v6** (`175` unseen 2025, `reasoning=low`)\* | RTX 5090 400 W\*, `UD-IQ4_XS` | 85/175 (48.57%) · Med **27/52** · 525.4 tok/s (1,336.0s) | **86/175 (49.14%)** · Med 25/52 · **547.9 tok/s** (**1,231.0s**) | `-0.57%` (1 prob) · `+8.5%` wall (`67` vs `12` 8K caps) |
+| **BFCL v3** (`1,240` tool calls, `reasoning=low`)\* | RTX 5090 400 W\*, `UD-IQ4_XS` | 1,060/1,240 (85.48%) @ **529.2 tok/s** (**423.0s**) | **1,064/1,240 (85.81%)** @ 487.8 tok/s (529.9s) | `-0.33%` (4 cases) · **1.25×** faster (`-20.2%` wall) |
+| **10,240-tok 5-File Feature Build** (`enable_thinking=False`)\* | RTX 5090 400 W\*, `UD-IQ4_XS` | **17.15s** (`13,026` ptok · 22.0 GiB) | 17.19s (`13,055` ptok · **21.2 GiB**) | Dead heat (`-0.2%` wall) |
+
+*\*LiveCodeBench v6, BFCL v3, and the 10,240-tok feature build ran on the earlier 400 W RTX 5090 host; HumanEval-164 and GSM8K-200 above were re-run on the post-fix `4/4 128/128 (0-DIFF PASS)` binary. On LiveCodeBench v6, `qwen4_fast` hit the `8,192`-token cap `67` times (`empty_code: 64`) vs Strata `12` (`empty_code: 0`) because `tools/serve.py` relies on Qwen4's Jinja template without a server-side thinking-token cap or loop guard.*
+
 ### Exact Dual-Track KL Divergence vs Uncompressed Official BF16 (`Qwen/Qwen4-35B-A3B`)
 
-Full `248,320`-vocabulary FP32 `KL(P_bf16 || P_quant)` across **WikiText-2 raw** (`4,088` positions, `ref PPL = 9.09`) and **Assistant Chat** (`1,873` assistant-only masked positions spanning coding, tool-calling, CUDA, and science, `ref PPL = 2.00`). Raw JSON: [`benchmarks/quality/kld_vs_bf16.json`](benchmarks/quality/kld_vs_bf16.json).
+Standalone `qwen4_fast` fidelity measurement (`248,320`-vocabulary FP32 `KL(P_bf16 || P_quant)`) across **WikiText-2 raw** (`4,088` positions, `ref PPL = 9.09`) and **Assistant Chat** (`1,873` assistant-only masked positions, `ref PPL = 2.00`). `UD-IQ4_XS`, `--fp4`, and Strata engine KLD were not directly measured in this file. Raw JSON: [`benchmarks/quality/kld_vs_bf16.json`](benchmarks/quality/kld_vs_bf16.json).
 
 | Quantization | WikiText-2 KLD | Chat KLD | Top-1 Match *(WT2 / Chat)* | Top-5 Match *(WT2 / Chat)* | Engine Support |
 |---|---:|---:|---:|---:|---|
@@ -198,10 +274,11 @@ All pre-packed weights (`nvfp4/`, `ud_iq4_xs/`, `iq3_xxs/`, `tokenizer-compat/`)
 | **32 GB+ Blackwell** | RTX 5090, RTX PRO 4500 | `nvfp4/` (`qwen4_fast`) | ~45 GB | `--fp6` *(or `--fp4`)* · `64K` BF16 / `512K` FP8 / **`1M`** INT4 |
 | **24–48 GB NVIDIA** | RTX 3090, 4090, A6000, L40S | `ud_iq4_xs/` (`qwen4_fast_iq`, 4-bit default) | ~32 GB | `64K` INT8 (24 GB: `22.0 GiB`, 100% VRAM) / BF16 (48 GB) · `--track iq3_xxs` opt. |
 | **16 GB NVIDIA** | RTX 5080, 5070 Ti, 4080, 4070 Ti S, 5060 Ti, 2000 Ada | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `64K` INT8 / **`256K`** INT4 · 100% experts in VRAM (`14.3 GiB`) |
-| **12 GB NVIDIA** | RTX 3060, 3080 Ti, 4070 Ti, 5070 *(32 GB RAM rec.)* | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `64K` INT8 / **`256K`** INT4 · 77% hot experts in VRAM (`11.6 GiB`) |
+| **12 GB NVIDIA** | RTX 3060, 3080 Ti, 4070, 4070 Ti, 5070 *(32 GB RAM rec.)* | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `64K` INT8 / **`256K`** INT4 · 66–78% hot experts in VRAM + hybrid AVX2/PCIe |
+| **8 GB NVIDIA** | RTX 3070, 4060 *(32–64 GB RAM rec.)* | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `32K` INT8 · 37.4% hot experts in VRAM + Wave 12.5 hybrid AVX2/PCIe (`154–176 tok/s` on RTX 3070) |
 | **Apple Silicon 16 GB+** | M2 Pro 16 GB → M4 Ultra (`Metal 3.1`) | `iq3_xxs/` (`qwen4_fast_metal`) | ~27 GB | `16K` INT8 (16 GB) / `64K` INT8–BF16 (24 GB+) · NVMe PLE + LRU |
 
-> **Honest note on 8 GB GPUs:** `Qwen4-35B-A3B` packs `14–19 GiB` of MoE weights plus a `10.73 GiB` PLE n-gram table. On 8 GB VRAM, over half the experts must stream over PCIe from CPU RAM, cutting speeds dramatically — we recommend **12 GB+ NVIDIA VRAM (+ 32 GB host RAM)** or **16 GB+ Apple Silicon** for fast local decode.
+> **Note on 8 GB GPUs:** With Wave 12.5 hybrid CPU AVX2+FMA / PCIe cold-expert co-execution and a 32K INT8 KV cap, an **RTX 3070 8 GB** reaches **`154.4 tok/s`** (`standard-v1` short, `+20.5%` vs Strata) and **`176.4` greedy / `167.8` sample** on the 16-prompt A2A suite (`3/3 128/128 0-Diff`). Model host-RAM buffers total **`22.96 GiB`** (`0.95` embed + `10.73` PLE + `11.28` cold-expert pool), so we recommend **`32–64 GB` system RAM** (verified on a `125 GiB` RAM EPYC host; not directly tested on a 32 GB consumer desktop).
 
 ---
 

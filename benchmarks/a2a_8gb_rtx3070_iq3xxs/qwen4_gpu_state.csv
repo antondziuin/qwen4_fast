@@ -1,0 +1,2 @@
+name, memory.used [MiB], memory.total [MiB], clocks.current.graphics [MHz], clocks.current.memory [MHz], power.draw [W], temperature.gpu
+NVIDIA GeForce RTX 3070, 7791 MiB, 8192 MiB, 1815 MHz, 6801 MHz, 53.83 W, 43

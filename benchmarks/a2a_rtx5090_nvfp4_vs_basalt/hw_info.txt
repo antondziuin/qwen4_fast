@@ -1,0 +1,13 @@
+name, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, clocks.max.graphics [MHz], clocks.max.memory [MHz], power.limit [W]
+NVIDIA GeForce RTX 5090, 32607 MiB, 5, 16, 3090 MHz, 14001 MHz, 575.00 W
+CPU(s):                                  32
+On-line CPU(s) list:                     0-31
+Model name:                              AMD Ryzen 9 7945HX with Radeon Graphics
+CPU(s) scaling MHz:                      22%
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-31
+               total        used        free      shared  buff/cache   available
+Mem:            92Gi       3.7Gi        63Gi       2.3Mi        25Gi        88Gi
+Swap:          8.0Gi        66Mi       7.9Gi
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0

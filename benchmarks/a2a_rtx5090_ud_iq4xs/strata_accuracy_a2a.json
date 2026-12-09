@@ -1,0 +1,2576 @@
+{
+  "schema": "qwen4_fast.accuracy_a2a.v1",
+  "label": "strata_rtx5090_32gb_ud_iq4xs",
+  "url": "http://127.0.0.1:8080",
+  "model_id": "qwen4-35b-a3b-ud-iq4_xs",
+  "temperature": 0.0,
+  "enable_thinking": false,
+  "humaneval": {
+    "suite": "humaneval",
+    "passed": 151,
+    "total": 164,
+    "pass@1_pct": 92.07,
+    "decode_tps": 855.3,
+    "wall_s": 57.1,
+    "details": [
+      {
+        "task_id": "HumanEval/0",
+        "passed": true,
+        "error": "",
+        "tokens": 168,
+        "ttft_s": 0.105
+      },
+      {
+        "task_id": "HumanEval/1",
+        "passed": true,
+        "error": "",
+        "tokens": 198,
+        "ttft_s": 0.113
+      },
+      {
+        "task_id": "HumanEval/2",
+        "passed": true,
+        "error": "",
+        "tokens": 98,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/3",
+        "passed": true,
+        "error": "",
+        "tokens": 39,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/4",
+        "passed": true,
+        "error": "",
+        "tokens": 34,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/5",
+        "passed": true,
+        "error": "",
+        "tokens": 139,
+        "ttft_s": 0.156
+      },
+      {
+        "task_id": "HumanEval/6",
+        "passed": true,
+        "error": "",
+        "tokens": 199,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/7",
+        "passed": true,
+        "error": "",
+        "tokens": 18,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/8",
+        "passed": true,
+        "error": "",
+        "tokens": 154,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/9",
+        "passed": true,
+        "error": "",
+        "tokens": 145,
+        "ttft_s": 0.153
+      },
+      {
+        "task_id": "HumanEval/10",
+        "passed": true,
+        "error": "",
+        "tokens": 175,
+        "ttft_s": 0.166
+      },
+      {
+        "task_id": "HumanEval/11",
+        "passed": true,
+        "error": "",
+        "tokens": 108,
+        "ttft_s": 0.162
+      },
+      {
+        "task_id": "HumanEval/12",
+        "passed": false,
+        "error": "IndentationError: unindent does not match any outer indentation level (<string>, line 16)",
+        "tokens": 48,
+        "ttft_s": 0.165
+      },
+      {
+        "task_id": "HumanEval/13",
+        "passed": true,
+        "error": "",
+        "tokens": 95,
+        "ttft_s": 0.159
+      },
+      {
+        "task_id": "HumanEval/14",
+        "passed": true,
+        "error": "",
+        "tokens": 79,
+        "ttft_s": 0.146
+      },
+      {
+        "task_id": "HumanEval/15",
+        "passed": true,
+        "error": "",
+        "tokens": 92,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/16",
+        "passed": true,
+        "error": "",
+        "tokens": 81,
+        "ttft_s": 0.129
+      },
+      {
+        "task_id": "HumanEval/17",
+        "passed": true,
+        "error": "",
+        "tokens": 213,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/18",
+        "passed": true,
+        "error": "",
+        "tokens": 150,
+        "ttft_s": 0.163
+      },
+      {
+        "task_id": "HumanEval/19",
+        "passed": true,
+        "error": "",
+        "tokens": 211,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/20",
+        "passed": true,
+        "error": "",
+        "tokens": 261,
+        "ttft_s": 0.155
+      },
+      {
+        "task_id": "HumanEval/21",
+        "passed": true,
+        "error": "",
+        "tokens": 162,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/22",
+        "passed": true,
+        "error": "",
+        "tokens": 106,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/23",
+        "passed": true,
+        "error": "",
+        "tokens": 70,
+        "ttft_s": 0.131
+      },
+      {
+        "task_id": "HumanEval/24",
+        "passed": true,
+        "error": "",
+        "tokens": 86,
+        "ttft_s": 0.133
+      },
+      {
+        "task_id": "HumanEval/25",
+        "passed": true,
+        "error": "",
+        "tokens": 197,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/26",
+        "passed": true,
+        "error": "",
+        "tokens": 118,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/27",
+        "passed": true,
+        "error": "",
+        "tokens": 58,
+        "ttft_s": 0.129
+      },
+      {
+        "task_id": "HumanEval/28",
+        "passed": true,
+        "error": "",
+        "tokens": 11,
+        "ttft_s": 0.141
+      },
+      {
+        "task_id": "HumanEval/29",
+        "passed": true,
+        "error": "",
+        "tokens": 102,
+        "ttft_s": 0.159
+      },
+      {
+        "task_id": "HumanEval/30",
+        "passed": true,
+        "error": "",
+        "tokens": 139,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/31",
+        "passed": true,
+        "error": "",
+        "tokens": 213,
+        "ttft_s": 0.157
+      },
+      {
+        "task_id": "HumanEval/32",
+        "passed": true,
+        "error": "",
+        "tokens": 274,
+        "ttft_s": 0.15
+      },
+      {
+        "task_id": "HumanEval/33",
+        "passed": true,
+        "error": "",
+        "tokens": 226,
+        "ttft_s": 0.118
+      },
+      {
+        "task_id": "HumanEval/34",
+        "passed": true,
+        "error": "",
+        "tokens": 87,
+        "ttft_s": 0.108
+      },
+      {
+        "task_id": "HumanEval/35",
+        "passed": true,
+        "error": "",
+        "tokens": 97,
+        "ttft_s": 0.136
+      },
+      {
+        "task_id": "HumanEval/36",
+        "passed": true,
+        "error": "",
+        "tokens": 139,
+        "ttft_s": 0.151
+      },
+      {
+        "task_id": "HumanEval/37",
+        "passed": true,
+        "error": "",
+        "tokens": 189,
+        "ttft_s": 0.113
+      },
+      {
+        "task_id": "HumanEval/38",
+        "passed": true,
+        "error": "",
+        "tokens": 144,
+        "ttft_s": 0.181
+      },
+      {
+        "task_id": "HumanEval/39",
+        "passed": true,
+        "error": "",
+        "tokens": 269,
+        "ttft_s": 0.153
+      },
+      {
+        "task_id": "HumanEval/40",
+        "passed": true,
+        "error": "",
+        "tokens": 235,
+        "ttft_s": 0.153
+      },
+      {
+        "task_id": "HumanEval/41",
+        "passed": true,
+        "error": "",
+        "tokens": 164,
+        "ttft_s": 0.148
+      },
+      {
+        "task_id": "HumanEval/42",
+        "passed": true,
+        "error": "",
+        "tokens": 132,
+        "ttft_s": 0.139
+      },
+      {
+        "task_id": "HumanEval/43",
+        "passed": true,
+        "error": "",
+        "tokens": 211,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/44",
+        "passed": true,
+        "error": "",
+        "tokens": 154,
+        "ttft_s": 0.156
+      },
+      {
+        "task_id": "HumanEval/45",
+        "passed": true,
+        "error": "",
+        "tokens": 60,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/46",
+        "passed": true,
+        "error": "",
+        "tokens": 293,
+        "ttft_s": 0.136
+      },
+      {
+        "task_id": "HumanEval/47",
+        "passed": true,
+        "error": "",
+        "tokens": 145,
+        "ttft_s": 0.162
+      },
+      {
+        "task_id": "HumanEval/48",
+        "passed": true,
+        "error": "",
+        "tokens": 87,
+        "ttft_s": 0.148
+      },
+      {
+        "task_id": "HumanEval/49",
+        "passed": true,
+        "error": "",
+        "tokens": 134,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/50",
+        "passed": true,
+        "error": "",
+        "tokens": 38,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/51",
+        "passed": true,
+        "error": "",
+        "tokens": 165,
+        "ttft_s": 0.151
+      },
+      {
+        "task_id": "HumanEval/52",
+        "passed": true,
+        "error": "",
+        "tokens": 100,
+        "ttft_s": 0.146
+      },
+      {
+        "task_id": "HumanEval/53",
+        "passed": true,
+        "error": "",
+        "tokens": 63,
+        "ttft_s": 0.132
+      },
+      {
+        "task_id": "HumanEval/54",
+        "passed": true,
+        "error": "",
+        "tokens": 161,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/55",
+        "passed": true,
+        "error": "",
+        "tokens": 97,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/56",
+        "passed": true,
+        "error": "",
+        "tokens": 154,
+        "ttft_s": 0.148
+      },
+      {
+        "task_id": "HumanEval/57",
+        "passed": true,
+        "error": "",
+        "tokens": 138,
+        "ttft_s": 0.146
+      },
+      {
+        "task_id": "HumanEval/58",
+        "passed": true,
+        "error": "",
+        "tokens": 142,
+        "ttft_s": 0.139
+      },
+      {
+        "task_id": "HumanEval/59",
+        "passed": true,
+        "error": "",
+        "tokens": 159,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/60",
+        "passed": true,
+        "error": "",
+        "tokens": 125,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/61",
+        "passed": true,
+        "error": "",
+        "tokens": 153,
+        "ttft_s": 0.152
+      },
+      {
+        "task_id": "HumanEval/62",
+        "passed": true,
+        "error": "",
+        "tokens": 136,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/63",
+        "passed": true,
+        "error": "",
+        "tokens": 90,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/64",
+        "passed": true,
+        "error": "",
+        "tokens": 193,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/65",
+        "passed": true,
+        "error": "",
+        "tokens": 127,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/66",
+        "passed": true,
+        "error": "",
+        "tokens": 140,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/67",
+        "passed": true,
+        "error": "",
+        "tokens": 39,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/68",
+        "passed": true,
+        "error": "",
+        "tokens": 86,
+        "ttft_s": 0.158
+      },
+      {
+        "task_id": "HumanEval/69",
+        "passed": true,
+        "error": "",
+        "tokens": 218,
+        "ttft_s": 0.151
+      },
+      {
+        "task_id": "HumanEval/70",
+        "passed": true,
+        "error": "",
+        "tokens": 206,
+        "ttft_s": 0.165
+      },
+      {
+        "task_id": "HumanEval/71",
+        "passed": true,
+        "error": "",
+        "tokens": 205,
+        "ttft_s": 0.171
+      },
+      {
+        "task_id": "HumanEval/72",
+        "passed": true,
+        "error": "",
+        "tokens": 254,
+        "ttft_s": 0.181
+      },
+      {
+        "task_id": "HumanEval/73",
+        "passed": true,
+        "error": "",
+        "tokens": 210,
+        "ttft_s": 0.157
+      },
+      {
+        "task_id": "HumanEval/74",
+        "passed": true,
+        "error": "",
+        "tokens": 255,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/75",
+        "passed": true,
+        "error": "",
+        "tokens": 228,
+        "ttft_s": 0.135
+      },
+      {
+        "task_id": "HumanEval/76",
+        "passed": true,
+        "error": "",
+        "tokens": 191,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/77",
+        "passed": true,
+        "error": "",
+        "tokens": 149,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/78",
+        "passed": true,
+        "error": "",
+        "tokens": 48,
+        "ttft_s": 0.159
+      },
+      {
+        "task_id": "HumanEval/79",
+        "passed": true,
+        "error": "",
+        "tokens": 170,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/80",
+        "passed": true,
+        "error": "",
+        "tokens": 194,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/81",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 512,
+        "ttft_s": 0.155
+      },
+      {
+        "task_id": "HumanEval/82",
+        "passed": true,
+        "error": "",
+        "tokens": 139,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/83",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 85,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/84",
+        "passed": true,
+        "error": "",
+        "tokens": 180,
+        "ttft_s": 0.148
+      },
+      {
+        "task_id": "HumanEval/85",
+        "passed": true,
+        "error": "",
+        "tokens": 88,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/86",
+        "passed": true,
+        "error": "",
+        "tokens": 159,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/87",
+        "passed": true,
+        "error": "",
+        "tokens": 337,
+        "ttft_s": 0.158
+      },
+      {
+        "task_id": "HumanEval/88",
+        "passed": true,
+        "error": "",
+        "tokens": 264,
+        "ttft_s": 0.158
+      },
+      {
+        "task_id": "HumanEval/89",
+        "passed": true,
+        "error": "",
+        "tokens": 194,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/90",
+        "passed": true,
+        "error": "",
+        "tokens": 158,
+        "ttft_s": 0.139
+      },
+      {
+        "task_id": "HumanEval/91",
+        "passed": false,
+        "error": "NameError: name 're' is not defined",
+        "tokens": 63,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/92",
+        "passed": true,
+        "error": "",
+        "tokens": 184,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/93",
+        "passed": false,
+        "error": "AssertionError: This prints if this assert fails 2 (good for debugging!)",
+        "tokens": 273,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/94",
+        "passed": true,
+        "error": "",
+        "tokens": 167,
+        "ttft_s": 0.156
+      },
+      {
+        "task_id": "HumanEval/95",
+        "passed": true,
+        "error": "",
+        "tokens": 251,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/96",
+        "passed": true,
+        "error": "",
+        "tokens": 254,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/97",
+        "passed": false,
+        "error": "AssertionError: First test error: 6",
+        "tokens": 139,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/98",
+        "passed": true,
+        "error": "",
+        "tokens": 119,
+        "ttft_s": 0.136
+      },
+      {
+        "task_id": "HumanEval/99",
+        "passed": true,
+        "error": "",
+        "tokens": 202,
+        "ttft_s": 0.146
+      },
+      {
+        "task_id": "HumanEval/100",
+        "passed": true,
+        "error": "",
+        "tokens": 159,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/101",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 140,
+        "ttft_s": 0.139
+      },
+      {
+        "task_id": "HumanEval/102",
+        "passed": true,
+        "error": "",
+        "tokens": 155,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/103",
+        "passed": true,
+        "error": "",
+        "tokens": 63,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/104",
+        "passed": true,
+        "error": "",
+        "tokens": 149,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/105",
+        "passed": true,
+        "error": "",
+        "tokens": 106,
+        "ttft_s": 0.155
+      },
+      {
+        "task_id": "HumanEval/106",
+        "passed": true,
+        "error": "",
+        "tokens": 198,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/107",
+        "passed": true,
+        "error": "",
+        "tokens": 85,
+        "ttft_s": 0.155
+      },
+      {
+        "task_id": "HumanEval/108",
+        "passed": true,
+        "error": "",
+        "tokens": 205,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/109",
+        "passed": true,
+        "error": "",
+        "tokens": 61,
+        "ttft_s": 0.152
+      },
+      {
+        "task_id": "HumanEval/110",
+        "passed": true,
+        "error": "",
+        "tokens": 275,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/111",
+        "passed": true,
+        "error": "",
+        "tokens": 237,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/112",
+        "passed": true,
+        "error": "",
+        "tokens": 33,
+        "ttft_s": 0.163
+      },
+      {
+        "task_id": "HumanEval/113",
+        "passed": true,
+        "error": "",
+        "tokens": 258,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/114",
+        "passed": true,
+        "error": "",
+        "tokens": 161,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/115",
+        "passed": true,
+        "error": "",
+        "tokens": 48,
+        "ttft_s": 0.164
+      },
+      {
+        "task_id": "HumanEval/116",
+        "passed": true,
+        "error": "",
+        "tokens": 198,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/117",
+        "passed": true,
+        "error": "",
+        "tokens": 91,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/118",
+        "passed": false,
+        "error": "IndexError: string index out of range",
+        "tokens": 230,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/119",
+        "passed": true,
+        "error": "",
+        "tokens": 277,
+        "ttft_s": 0.15
+      },
+      {
+        "task_id": "HumanEval/120",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 15,
+        "ttft_s": 0.151
+      },
+      {
+        "task_id": "HumanEval/121",
+        "passed": true,
+        "error": "",
+        "tokens": 138,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/122",
+        "passed": true,
+        "error": "",
+        "tokens": 183,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/123",
+        "passed": true,
+        "error": "",
+        "tokens": 320,
+        "ttft_s": 0.164
+      },
+      {
+        "task_id": "HumanEval/124",
+        "passed": true,
+        "error": "",
+        "tokens": 494,
+        "ttft_s": 0.156
+      },
+      {
+        "task_id": "HumanEval/125",
+        "passed": true,
+        "error": "",
+        "tokens": 223,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/126",
+        "passed": true,
+        "error": "",
+        "tokens": 308,
+        "ttft_s": 0.154
+      },
+      {
+        "task_id": "HumanEval/127",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 382,
+        "ttft_s": 0.158
+      },
+      {
+        "task_id": "HumanEval/128",
+        "passed": true,
+        "error": "",
+        "tokens": 202,
+        "ttft_s": 0.146
+      },
+      {
+        "task_id": "HumanEval/129",
+        "passed": true,
+        "error": "",
+        "tokens": 281,
+        "ttft_s": 0.163
+      },
+      {
+        "task_id": "HumanEval/130",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 331,
+        "ttft_s": 0.148
+      },
+      {
+        "task_id": "HumanEval/131",
+        "passed": true,
+        "error": "",
+        "tokens": 138,
+        "ttft_s": 0.133
+      },
+      {
+        "task_id": "HumanEval/132",
+        "passed": false,
+        "error": "AssertionError: This prints if this assert fails 1 (good for debugging!)",
+        "tokens": 512,
+        "ttft_s": 0.151
+      },
+      {
+        "task_id": "HumanEval/133",
+        "passed": true,
+        "error": "",
+        "tokens": 31,
+        "ttft_s": 0.14
+      },
+      {
+        "task_id": "HumanEval/134",
+        "passed": true,
+        "error": "",
+        "tokens": 228,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/135",
+        "passed": true,
+        "error": "",
+        "tokens": 146,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/136",
+        "passed": true,
+        "error": "",
+        "tokens": 212,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/137",
+        "passed": true,
+        "error": "",
+        "tokens": 215,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/138",
+        "passed": true,
+        "error": "",
+        "tokens": 93,
+        "ttft_s": 0.138
+      },
+      {
+        "task_id": "HumanEval/139",
+        "passed": true,
+        "error": "",
+        "tokens": 143,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/140",
+        "passed": true,
+        "error": "",
+        "tokens": 229,
+        "ttft_s": 0.135
+      },
+      {
+        "task_id": "HumanEval/141",
+        "passed": true,
+        "error": "",
+        "tokens": 378,
+        "ttft_s": 0.145
+      },
+      {
+        "task_id": "HumanEval/142",
+        "passed": true,
+        "error": "",
+        "tokens": 246,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/143",
+        "passed": true,
+        "error": "",
+        "tokens": 93,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/144",
+        "passed": true,
+        "error": "",
+        "tokens": 201,
+        "ttft_s": 0.155
+      },
+      {
+        "task_id": "HumanEval/145",
+        "passed": false,
+        "error": "AssertionError: ",
+        "tokens": 162,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/146",
+        "passed": true,
+        "error": "",
+        "tokens": 198,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/147",
+        "passed": true,
+        "error": "",
+        "tokens": 110,
+        "ttft_s": 0.144
+      },
+      {
+        "task_id": "HumanEval/148",
+        "passed": true,
+        "error": "",
+        "tokens": 126,
+        "ttft_s": 0.122
+      },
+      {
+        "task_id": "HumanEval/149",
+        "passed": true,
+        "error": "",
+        "tokens": 36,
+        "ttft_s": 0.184
+      },
+      {
+        "task_id": "HumanEval/150",
+        "passed": true,
+        "error": "",
+        "tokens": 143,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/151",
+        "passed": true,
+        "error": "",
+        "tokens": 189,
+        "ttft_s": 0.147
+      },
+      {
+        "task_id": "HumanEval/152",
+        "passed": true,
+        "error": "",
+        "tokens": 24,
+        "ttft_s": 0.149
+      },
+      {
+        "task_id": "HumanEval/153",
+        "passed": true,
+        "error": "",
+        "tokens": 105,
+        "ttft_s": 0.152
+      },
+      {
+        "task_id": "HumanEval/154",
+        "passed": true,
+        "error": "",
+        "tokens": 166,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/155",
+        "passed": true,
+        "error": "",
+        "tokens": 132,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/156",
+        "passed": true,
+        "error": "",
+        "tokens": 286,
+        "ttft_s": 0.143
+      },
+      {
+        "task_id": "HumanEval/157",
+        "passed": true,
+        "error": "",
+        "tokens": 146,
+        "ttft_s": 0.142
+      },
+      {
+        "task_id": "HumanEval/158",
+        "passed": true,
+        "error": "",
+        "tokens": 143,
+        "ttft_s": 0.137
+      },
+      {
+        "task_id": "HumanEval/159",
+        "passed": true,
+        "error": "",
+        "tokens": 335,
+        "ttft_s": 0.151
+      },
+      {
+        "task_id": "HumanEval/160",
+        "passed": true,
+        "error": "",
+        "tokens": 259,
+        "ttft_s": 0.162
+      },
+      {
+        "task_id": "HumanEval/161",
+        "passed": true,
+        "error": "",
+        "tokens": 160,
+        "ttft_s": 0.139
+      },
+      {
+        "task_id": "HumanEval/162",
+        "passed": true,
+        "error": "",
+        "tokens": 120,
+        "ttft_s": 0.15
+      },
+      {
+        "task_id": "HumanEval/163",
+        "passed": true,
+        "error": "",
+        "tokens": 162,
+        "ttft_s": 0.136
+      }
+    ]
+  },
+  "gsm8k": {
+    "suite": "gsm8k",
+    "passed": 193,
+    "total": 200,
+    "accuracy_pct": 96.5,
+    "decode_tps": 680.6,
+    "wall_s": 91.9,
+    "details": [
+      {
+        "idx": 0,
+        "passed": true,
+        "gold": "18",
+        "pred": "18",
+        "tokens": 74
+      },
+      {
+        "idx": 1,
+        "passed": true,
+        "gold": "3",
+        "pred": "3",
+        "tokens": 158
+      },
+      {
+        "idx": 2,
+        "passed": true,
+        "gold": "70000",
+        "pred": "70000",
+        "tokens": 263
+      },
+      {
+        "idx": 3,
+        "passed": true,
+        "gold": "540",
+        "pred": "540",
+        "tokens": 55
+      },
+      {
+        "idx": 4,
+        "passed": true,
+        "gold": "20",
+        "pred": "20",
+        "tokens": 264
+      },
+      {
+        "idx": 5,
+        "passed": true,
+        "gold": "64",
+        "pred": "64",
+        "tokens": 295
+      },
+      {
+        "idx": 6,
+        "passed": true,
+        "gold": "260",
+        "pred": "260",
+        "tokens": 152
+      },
+      {
+        "idx": 7,
+        "passed": true,
+        "gold": "160",
+        "pred": "160",
+        "tokens": 356
+      },
+      {
+        "idx": 8,
+        "passed": false,
+        "gold": "45",
+        "pred": "135",
+        "tokens": 512
+      },
+      {
+        "idx": 9,
+        "passed": true,
+        "gold": "460",
+        "pred": "460",
+        "tokens": 326
+      },
+      {
+        "idx": 10,
+        "passed": true,
+        "gold": "366",
+        "pred": "366",
+        "tokens": 259
+      },
+      {
+        "idx": 11,
+        "passed": true,
+        "gold": "694",
+        "pred": "694",
+        "tokens": 257
+      },
+      {
+        "idx": 12,
+        "passed": true,
+        "gold": "13",
+        "pred": "13",
+        "tokens": 400
+      },
+      {
+        "idx": 13,
+        "passed": true,
+        "gold": "18",
+        "pred": "18",
+        "tokens": 429
+      },
+      {
+        "idx": 14,
+        "passed": true,
+        "gold": "60",
+        "pred": "60",
+        "tokens": 493
+      },
+      {
+        "idx": 15,
+        "passed": true,
+        "gold": "125",
+        "pred": "125",
+        "tokens": 160
+      },
+      {
+        "idx": 16,
+        "passed": true,
+        "gold": "230",
+        "pred": "230",
+        "tokens": 220
+      },
+      {
+        "idx": 17,
+        "passed": true,
+        "gold": "57500",
+        "pred": "57500",
+        "tokens": 285
+      },
+      {
+        "idx": 18,
+        "passed": true,
+        "gold": "7",
+        "pred": "7",
+        "tokens": 224
+      },
+      {
+        "idx": 19,
+        "passed": false,
+        "gold": "6",
+        "pred": "5",
+        "tokens": 512
+      },
+      {
+        "idx": 20,
+        "passed": true,
+        "gold": "15",
+        "pred": "15",
+        "tokens": 512
+      },
+      {
+        "idx": 21,
+        "passed": true,
+        "gold": "14",
+        "pred": "14",
+        "tokens": 266
+      },
+      {
+        "idx": 22,
+        "passed": true,
+        "gold": "7",
+        "pred": "7",
+        "tokens": 77
+      },
+      {
+        "idx": 23,
+        "passed": true,
+        "gold": "8",
+        "pred": "8",
+        "tokens": 57
+      },
+      {
+        "idx": 24,
+        "passed": true,
+        "gold": "26",
+        "pred": "26",
+        "tokens": 466
+      },
+      {
+        "idx": 25,
+        "passed": true,
+        "gold": "2",
+        "pred": "2",
+        "tokens": 121
+      },
+      {
+        "idx": 26,
+        "passed": true,
+        "gold": "243",
+        "pred": "243",
+        "tokens": 301
+      },
+      {
+        "idx": 27,
+        "passed": true,
+        "gold": "16",
+        "pred": "16",
+        "tokens": 269
+      },
+      {
+        "idx": 28,
+        "passed": true,
+        "gold": "25",
+        "pred": "25",
+        "tokens": 217
+      },
+      {
+        "idx": 29,
+        "passed": true,
+        "gold": "104",
+        "pred": "104",
+        "tokens": 233
+      },
+      {
+        "idx": 30,
+        "passed": true,
+        "gold": "109",
+        "pred": "109",
+        "tokens": 130
+      },
+      {
+        "idx": 31,
+        "passed": true,
+        "gold": "80",
+        "pred": "80",
+        "tokens": 326
+      },
+      {
+        "idx": 32,
+        "passed": true,
+        "gold": "35",
+        "pred": "35",
+        "tokens": 61
+      },
+      {
+        "idx": 33,
+        "passed": true,
+        "gold": "70",
+        "pred": "70",
+        "tokens": 124
+      },
+      {
+        "idx": 34,
+        "passed": true,
+        "gold": "23",
+        "pred": "23",
+        "tokens": 229
+      },
+      {
+        "idx": 35,
+        "passed": true,
+        "gold": "9",
+        "pred": "9",
+        "tokens": 92
+      },
+      {
+        "idx": 36,
+        "passed": false,
+        "gold": "75",
+        "pred": "15",
+        "tokens": 284
+      },
+      {
+        "idx": 37,
+        "passed": true,
+        "gold": "2",
+        "pred": "2",
+        "tokens": 425
+      },
+      {
+        "idx": 38,
+        "passed": true,
+        "gold": "10",
+        "pred": "10",
+        "tokens": 141
+      },
+      {
+        "idx": 39,
+        "passed": true,
+        "gold": "18",
+        "pred": "18",
+        "tokens": 188
+      },
+      {
+        "idx": 40,
+        "passed": true,
+        "gold": "8",
+        "pred": "8",
+        "tokens": 178
+      },
+      {
+        "idx": 41,
+        "passed": true,
+        "gold": "200",
+        "pred": "200",
+        "tokens": 346
+      },
+      {
+        "idx": 42,
+        "passed": true,
+        "gold": "26",
+        "pred": "26",
+        "tokens": 166
+      },
+      {
+        "idx": 43,
+        "passed": true,
+        "gold": "48",
+        "pred": "48",
+        "tokens": 199
+      },
+      {
+        "idx": 44,
+        "passed": true,
+        "gold": "20",
+        "pred": "20",
+        "tokens": 292
+      },
+      {
+        "idx": 45,
+        "passed": true,
+        "gold": "104",
+        "pred": "104",
+        "tokens": 152
+      },
+      {
+        "idx": 46,
+        "passed": true,
+        "gold": "163",
+        "pred": "163",
+        "tokens": 294
+      },
+      {
+        "idx": 47,
+        "passed": true,
+        "gold": "800",
+        "pred": "800",
+        "tokens": 130
+      },
+      {
+        "idx": 48,
+        "passed": true,
+        "gold": "8",
+        "pred": "8",
+        "tokens": 156
+      },
+      {
+        "idx": 49,
+        "passed": true,
+        "gold": "30",
+        "pred": "30",
+        "tokens": 289
+      },
+      {
+        "idx": 50,
+        "passed": true,
+        "gold": "294",
+        "pred": "294",
+        "tokens": 109
+      },
+      {
+        "idx": 51,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 64
+      },
+      {
+        "idx": 52,
+        "passed": true,
+        "gold": "15",
+        "pred": "15",
+        "tokens": 249
+      },
+      {
+        "idx": 53,
+        "passed": true,
+        "gold": "40",
+        "pred": "40",
+        "tokens": 80
+      },
+      {
+        "idx": 54,
+        "passed": true,
+        "gold": "40",
+        "pred": "40",
+        "tokens": 229
+      },
+      {
+        "idx": 55,
+        "passed": true,
+        "gold": "14",
+        "pred": "14",
+        "tokens": 150
+      },
+      {
+        "idx": 56,
+        "passed": true,
+        "gold": "3",
+        "pred": "3",
+        "tokens": 45
+      },
+      {
+        "idx": 57,
+        "passed": true,
+        "gold": "83",
+        "pred": "83",
+        "tokens": 456
+      },
+      {
+        "idx": 58,
+        "passed": true,
+        "gold": "57",
+        "pred": "57",
+        "tokens": 187
+      },
+      {
+        "idx": 59,
+        "passed": true,
+        "gold": "187",
+        "pred": "187",
+        "tokens": 158
+      },
+      {
+        "idx": 60,
+        "passed": true,
+        "gold": "17",
+        "pred": "17",
+        "tokens": 156
+      },
+      {
+        "idx": 61,
+        "passed": true,
+        "gold": "1430",
+        "pred": "1430",
+        "tokens": 222
+      },
+      {
+        "idx": 62,
+        "passed": false,
+        "gold": "25000",
+        "pred": "50000",
+        "tokens": 448
+      },
+      {
+        "idx": 63,
+        "passed": true,
+        "gold": "1596",
+        "pred": "1596",
+        "tokens": 340
+      },
+      {
+        "idx": 64,
+        "passed": true,
+        "gold": "300",
+        "pred": "300",
+        "tokens": 307
+      },
+      {
+        "idx": 65,
+        "passed": true,
+        "gold": "36",
+        "pred": "36",
+        "tokens": 79
+      },
+      {
+        "idx": 66,
+        "passed": true,
+        "gold": "48",
+        "pred": "48",
+        "tokens": 106
+      },
+      {
+        "idx": 67,
+        "passed": true,
+        "gold": "595",
+        "pred": "595",
+        "tokens": 104
+      },
+      {
+        "idx": 68,
+        "passed": true,
+        "gold": "36",
+        "pred": "36",
+        "tokens": 208
+      },
+      {
+        "idx": 69,
+        "passed": true,
+        "gold": "60",
+        "pred": "60",
+        "tokens": 185
+      },
+      {
+        "idx": 70,
+        "passed": true,
+        "gold": "7425",
+        "pred": "7425",
+        "tokens": 299
+      },
+      {
+        "idx": 71,
+        "passed": true,
+        "gold": "60",
+        "pred": "60",
+        "tokens": 116
+      },
+      {
+        "idx": 72,
+        "passed": true,
+        "gold": "221",
+        "pred": "221",
+        "tokens": 169
+      },
+      {
+        "idx": 73,
+        "passed": true,
+        "gold": "255",
+        "pred": "255",
+        "tokens": 304
+      },
+      {
+        "idx": 74,
+        "passed": true,
+        "gold": "88",
+        "pred": "88",
+        "tokens": 481
+      },
+      {
+        "idx": 75,
+        "passed": true,
+        "gold": "60",
+        "pred": "60",
+        "tokens": 142
+      },
+      {
+        "idx": 76,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 426
+      },
+      {
+        "idx": 77,
+        "passed": true,
+        "gold": "100",
+        "pred": "100",
+        "tokens": 101
+      },
+      {
+        "idx": 78,
+        "passed": true,
+        "gold": "6",
+        "pred": "6",
+        "tokens": 357
+      },
+      {
+        "idx": 79,
+        "passed": true,
+        "gold": "70",
+        "pred": "70",
+        "tokens": 165
+      },
+      {
+        "idx": 80,
+        "passed": true,
+        "gold": "10",
+        "pred": "10",
+        "tokens": 220
+      },
+      {
+        "idx": 81,
+        "passed": true,
+        "gold": "17",
+        "pred": "17",
+        "tokens": 232
+      },
+      {
+        "idx": 82,
+        "passed": true,
+        "gold": "623",
+        "pred": "623",
+        "tokens": 154
+      },
+      {
+        "idx": 83,
+        "passed": true,
+        "gold": "600",
+        "pred": "600",
+        "tokens": 178
+      },
+      {
+        "idx": 84,
+        "passed": true,
+        "gold": "15",
+        "pred": "15",
+        "tokens": 102
+      },
+      {
+        "idx": 85,
+        "passed": true,
+        "gold": "44",
+        "pred": "44",
+        "tokens": 171
+      },
+      {
+        "idx": 86,
+        "passed": true,
+        "gold": "22",
+        "pred": "22",
+        "tokens": 334
+      },
+      {
+        "idx": 87,
+        "passed": false,
+        "gold": "9360",
+        "pred": "12960",
+        "tokens": 491
+      },
+      {
+        "idx": 88,
+        "passed": true,
+        "gold": "8000",
+        "pred": "8000",
+        "tokens": 65
+      },
+      {
+        "idx": 89,
+        "passed": true,
+        "gold": "24",
+        "pred": "24",
+        "tokens": 159
+      },
+      {
+        "idx": 90,
+        "passed": true,
+        "gold": "225",
+        "pred": "225",
+        "tokens": 120
+      },
+      {
+        "idx": 91,
+        "passed": true,
+        "gold": "28",
+        "pred": "28",
+        "tokens": 75
+      },
+      {
+        "idx": 92,
+        "passed": true,
+        "gold": "4",
+        "pred": "4",
+        "tokens": 400
+      },
+      {
+        "idx": 93,
+        "passed": true,
+        "gold": "36",
+        "pred": "36",
+        "tokens": 364
+      },
+      {
+        "idx": 94,
+        "passed": true,
+        "gold": "348",
+        "pred": "348",
+        "tokens": 323
+      },
+      {
+        "idx": 95,
+        "passed": true,
+        "gold": "40",
+        "pred": "40",
+        "tokens": 162
+      },
+      {
+        "idx": 96,
+        "passed": true,
+        "gold": "3",
+        "pred": "3",
+        "tokens": 38
+      },
+      {
+        "idx": 97,
+        "passed": true,
+        "gold": "12",
+        "pred": "12",
+        "tokens": 319
+      },
+      {
+        "idx": 98,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 314
+      },
+      {
+        "idx": 99,
+        "passed": true,
+        "gold": "58",
+        "pred": "58",
+        "tokens": 140
+      },
+      {
+        "idx": 100,
+        "passed": true,
+        "gold": "175",
+        "pred": "175",
+        "tokens": 406
+      },
+      {
+        "idx": 101,
+        "passed": true,
+        "gold": "6",
+        "pred": "6",
+        "tokens": 132
+      },
+      {
+        "idx": 102,
+        "passed": true,
+        "gold": "26",
+        "pred": "26",
+        "tokens": 138
+      },
+      {
+        "idx": 103,
+        "passed": true,
+        "gold": "140",
+        "pred": "140",
+        "tokens": 311
+      },
+      {
+        "idx": 104,
+        "passed": true,
+        "gold": "500",
+        "pred": "500",
+        "tokens": 302
+      },
+      {
+        "idx": 105,
+        "passed": true,
+        "gold": "20",
+        "pred": "20",
+        "tokens": 52
+      },
+      {
+        "idx": 106,
+        "passed": true,
+        "gold": "72",
+        "pred": "72",
+        "tokens": 160
+      },
+      {
+        "idx": 107,
+        "passed": true,
+        "gold": "3",
+        "pred": "3",
+        "tokens": 196
+      },
+      {
+        "idx": 108,
+        "passed": true,
+        "gold": "50",
+        "pred": "50",
+        "tokens": 112
+      },
+      {
+        "idx": 109,
+        "passed": true,
+        "gold": "28",
+        "pred": "28",
+        "tokens": 255
+      },
+      {
+        "idx": 110,
+        "passed": true,
+        "gold": "45",
+        "pred": "45",
+        "tokens": 220
+      },
+      {
+        "idx": 111,
+        "passed": true,
+        "gold": "16",
+        "pred": "16",
+        "tokens": 358
+      },
+      {
+        "idx": 112,
+        "passed": true,
+        "gold": "24",
+        "pred": "24",
+        "tokens": 160
+      },
+      {
+        "idx": 113,
+        "passed": true,
+        "gold": "25",
+        "pred": "25",
+        "tokens": 141
+      },
+      {
+        "idx": 114,
+        "passed": true,
+        "gold": "6",
+        "pred": "6",
+        "tokens": 223
+      },
+      {
+        "idx": 115,
+        "passed": true,
+        "gold": "90",
+        "pred": "90",
+        "tokens": 281
+      },
+      {
+        "idx": 116,
+        "passed": true,
+        "gold": "42",
+        "pred": "42",
+        "tokens": 120
+      },
+      {
+        "idx": 117,
+        "passed": true,
+        "gold": "360",
+        "pred": "360",
+        "tokens": 148
+      },
+      {
+        "idx": 118,
+        "passed": true,
+        "gold": "4",
+        "pred": "4",
+        "tokens": 241
+      },
+      {
+        "idx": 119,
+        "passed": false,
+        "gold": "95200",
+        "pred": "1",
+        "tokens": 512
+      },
+      {
+        "idx": 120,
+        "passed": true,
+        "gold": "240",
+        "pred": "240",
+        "tokens": 202
+      },
+      {
+        "idx": 121,
+        "passed": true,
+        "gold": "27",
+        "pred": "27",
+        "tokens": 80
+      },
+      {
+        "idx": 122,
+        "passed": true,
+        "gold": "48",
+        "pred": "48",
+        "tokens": 160
+      },
+      {
+        "idx": 123,
+        "passed": true,
+        "gold": "50",
+        "pred": "50",
+        "tokens": 424
+      },
+      {
+        "idx": 124,
+        "passed": true,
+        "gold": "10",
+        "pred": "10",
+        "tokens": 251
+      },
+      {
+        "idx": 125,
+        "passed": true,
+        "gold": "10",
+        "pred": "10",
+        "tokens": 116
+      },
+      {
+        "idx": 126,
+        "passed": true,
+        "gold": "82",
+        "pred": "82",
+        "tokens": 61
+      },
+      {
+        "idx": 127,
+        "passed": true,
+        "gold": "120",
+        "pred": "120",
+        "tokens": 63
+      },
+      {
+        "idx": 128,
+        "passed": true,
+        "gold": "880",
+        "pred": "880",
+        "tokens": 223
+      },
+      {
+        "idx": 129,
+        "passed": true,
+        "gold": "10000",
+        "pred": "10000",
+        "tokens": 438
+      },
+      {
+        "idx": 130,
+        "passed": true,
+        "gold": "30",
+        "pred": "30",
+        "tokens": 78
+      },
+      {
+        "idx": 131,
+        "passed": true,
+        "gold": "940",
+        "pred": "940",
+        "tokens": 133
+      },
+      {
+        "idx": 132,
+        "passed": true,
+        "gold": "60",
+        "pred": "60",
+        "tokens": 392
+      },
+      {
+        "idx": 133,
+        "passed": true,
+        "gold": "13",
+        "pred": "13",
+        "tokens": 93
+      },
+      {
+        "idx": 134,
+        "passed": true,
+        "gold": "720",
+        "pred": "720",
+        "tokens": 53
+      },
+      {
+        "idx": 135,
+        "passed": true,
+        "gold": "40",
+        "pred": "40",
+        "tokens": 73
+      },
+      {
+        "idx": 136,
+        "passed": true,
+        "gold": "6",
+        "pred": "6",
+        "tokens": 186
+      },
+      {
+        "idx": 137,
+        "passed": true,
+        "gold": "29",
+        "pred": "29",
+        "tokens": 153
+      },
+      {
+        "idx": 138,
+        "passed": true,
+        "gold": "105",
+        "pred": "105",
+        "tokens": 404
+      },
+      {
+        "idx": 139,
+        "passed": true,
+        "gold": "70",
+        "pred": "70",
+        "tokens": 225
+      },
+      {
+        "idx": 140,
+        "passed": true,
+        "gold": "20",
+        "pred": "20",
+        "tokens": 186
+      },
+      {
+        "idx": 141,
+        "passed": true,
+        "gold": "400",
+        "pred": "400",
+        "tokens": 222
+      },
+      {
+        "idx": 142,
+        "passed": true,
+        "gold": "140",
+        "pred": "140",
+        "tokens": 80
+      },
+      {
+        "idx": 143,
+        "passed": true,
+        "gold": "16",
+        "pred": "16",
+        "tokens": 194
+      },
+      {
+        "idx": 144,
+        "passed": true,
+        "gold": "20",
+        "pred": "20",
+        "tokens": 102
+      },
+      {
+        "idx": 145,
+        "passed": true,
+        "gold": "4000",
+        "pred": "4000",
+        "tokens": 287
+      },
+      {
+        "idx": 146,
+        "passed": true,
+        "gold": "2125",
+        "pred": "2125",
+        "tokens": 283
+      },
+      {
+        "idx": 147,
+        "passed": true,
+        "gold": "75",
+        "pred": "75",
+        "tokens": 317
+      },
+      {
+        "idx": 148,
+        "passed": true,
+        "gold": "30",
+        "pred": "30",
+        "tokens": 54
+      },
+      {
+        "idx": 149,
+        "passed": true,
+        "gold": "16",
+        "pred": "16",
+        "tokens": 91
+      },
+      {
+        "idx": 150,
+        "passed": true,
+        "gold": "4",
+        "pred": "4",
+        "tokens": 424
+      },
+      {
+        "idx": 151,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 108
+      },
+      {
+        "idx": 152,
+        "passed": true,
+        "gold": "4",
+        "pred": "4",
+        "tokens": 134
+      },
+      {
+        "idx": 153,
+        "passed": true,
+        "gold": "48",
+        "pred": "48",
+        "tokens": 295
+      },
+      {
+        "idx": 154,
+        "passed": true,
+        "gold": "272",
+        "pred": "272",
+        "tokens": 115
+      },
+      {
+        "idx": 155,
+        "passed": true,
+        "gold": "280",
+        "pred": "280",
+        "tokens": 145
+      },
+      {
+        "idx": 156,
+        "passed": true,
+        "gold": "1400",
+        "pred": "1400",
+        "tokens": 204
+      },
+      {
+        "idx": 157,
+        "passed": true,
+        "gold": "80",
+        "pred": "80",
+        "tokens": 323
+      },
+      {
+        "idx": 158,
+        "passed": true,
+        "gold": "34",
+        "pred": "34",
+        "tokens": 217
+      },
+      {
+        "idx": 159,
+        "passed": true,
+        "gold": "15",
+        "pred": "15",
+        "tokens": 101
+      },
+      {
+        "idx": 160,
+        "passed": true,
+        "gold": "16",
+        "pred": "16",
+        "tokens": 241
+      },
+      {
+        "idx": 161,
+        "passed": true,
+        "gold": "32",
+        "pred": "32",
+        "tokens": 259
+      },
+      {
+        "idx": 162,
+        "passed": true,
+        "gold": "92",
+        "pred": "92",
+        "tokens": 418
+      },
+      {
+        "idx": 163,
+        "passed": true,
+        "gold": "50",
+        "pred": "50",
+        "tokens": 177
+      },
+      {
+        "idx": 164,
+        "passed": true,
+        "gold": "15",
+        "pred": "15",
+        "tokens": 263
+      },
+      {
+        "idx": 165,
+        "passed": true,
+        "gold": "77",
+        "pred": "77",
+        "tokens": 262
+      },
+      {
+        "idx": 166,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 216
+      },
+      {
+        "idx": 167,
+        "passed": true,
+        "gold": "16",
+        "pred": "16",
+        "tokens": 222
+      },
+      {
+        "idx": 168,
+        "passed": true,
+        "gold": "18",
+        "pred": "18",
+        "tokens": 223
+      },
+      {
+        "idx": 169,
+        "passed": true,
+        "gold": "120",
+        "pred": "120",
+        "tokens": 92
+      },
+      {
+        "idx": 170,
+        "passed": true,
+        "gold": "150",
+        "pred": "150",
+        "tokens": 357
+      },
+      {
+        "idx": 171,
+        "passed": true,
+        "gold": "1210",
+        "pred": "1210",
+        "tokens": 286
+      },
+      {
+        "idx": 172,
+        "passed": true,
+        "gold": "51",
+        "pred": "51",
+        "tokens": 140
+      },
+      {
+        "idx": 173,
+        "passed": true,
+        "gold": "18000",
+        "pred": "18000",
+        "tokens": 343
+      },
+      {
+        "idx": 174,
+        "passed": true,
+        "gold": "95",
+        "pred": "95",
+        "tokens": 288
+      },
+      {
+        "idx": 175,
+        "passed": true,
+        "gold": "15",
+        "pred": "15",
+        "tokens": 288
+      },
+      {
+        "idx": 176,
+        "passed": true,
+        "gold": "100",
+        "pred": "100",
+        "tokens": 181
+      },
+      {
+        "idx": 177,
+        "passed": true,
+        "gold": "350",
+        "pred": "350",
+        "tokens": 174
+      },
+      {
+        "idx": 178,
+        "passed": true,
+        "gold": "122",
+        "pred": "122",
+        "tokens": 312
+      },
+      {
+        "idx": 179,
+        "passed": true,
+        "gold": "130",
+        "pred": "130",
+        "tokens": 62
+      },
+      {
+        "idx": 180,
+        "passed": true,
+        "gold": "20",
+        "pred": "20",
+        "tokens": 54
+      },
+      {
+        "idx": 181,
+        "passed": true,
+        "gold": "160",
+        "pred": "160",
+        "tokens": 203
+      },
+      {
+        "idx": 182,
+        "passed": true,
+        "gold": "23",
+        "pred": "23",
+        "tokens": 204
+      },
+      {
+        "idx": 183,
+        "passed": true,
+        "gold": "2",
+        "pred": "2",
+        "tokens": 187
+      },
+      {
+        "idx": 184,
+        "passed": true,
+        "gold": "25",
+        "pred": "25",
+        "tokens": 373
+      },
+      {
+        "idx": 185,
+        "passed": true,
+        "gold": "30",
+        "pred": "30",
+        "tokens": 141
+      },
+      {
+        "idx": 186,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 285
+      },
+      {
+        "idx": 187,
+        "passed": false,
+        "gold": "106",
+        "pred": "106.12",
+        "tokens": 431
+      },
+      {
+        "idx": 188,
+        "passed": true,
+        "gold": "50",
+        "pred": "50",
+        "tokens": 221
+      },
+      {
+        "idx": 189,
+        "passed": true,
+        "gold": "34",
+        "pred": "34",
+        "tokens": 142
+      },
+      {
+        "idx": 190,
+        "passed": true,
+        "gold": "360",
+        "pred": "360",
+        "tokens": 71
+      },
+      {
+        "idx": 191,
+        "passed": true,
+        "gold": "5",
+        "pred": "5",
+        "tokens": 241
+      },
+      {
+        "idx": 192,
+        "passed": true,
+        "gold": "91",
+        "pred": "91",
+        "tokens": 323
+      },
+      {
+        "idx": 193,
+        "passed": true,
+        "gold": "24",
+        "pred": "24",
+        "tokens": 138
+      },
+      {
+        "idx": 194,
+        "passed": true,
+        "gold": "10",
+        "pred": "10",
+        "tokens": 47
+      },
+      {
+        "idx": 195,
+        "passed": true,
+        "gold": "12",
+        "pred": "12",
+        "tokens": 162
+      },
+      {
+        "idx": 196,
+        "passed": true,
+        "gold": "120",
+        "pred": "120",
+        "tokens": 200
+      },
+      {
+        "idx": 197,
+        "passed": true,
+        "gold": "6277",
+        "pred": "6277",
+        "tokens": 207
+      },
+      {
+        "idx": 198,
+        "passed": true,
+        "gold": "320",
+        "pred": "320",
+        "tokens": 140
+      },
+      {
+        "idx": 199,
+        "passed": true,
+        "gold": "7500",
+        "pred": "7500",
+        "tokens": 113
+      }
+    ]
+  }
+}

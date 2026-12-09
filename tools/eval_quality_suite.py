@@ -63,6 +63,10 @@ def chat_completion_stream(
         "stream": True,
         "stream_options": {"include_usage": True},
         "reasoning_effort": reasoning_effort,
+        "chat_template_kwargs": {
+            "enable_thinking": (reasoning_effort != "off"),
+            "preserve_thinking": True,
+        },
     }
     if seed is not None:
         payload["seed"] = seed
@@ -101,10 +105,11 @@ def chat_completion_stream(
             if c0.get("finish_reason"):
                 finish_reason = c0["finish_reason"]
             delta = c0.get("delta") or {}
-            if delta.get("reasoning_content"):
+            r_delta = delta.get("reasoning_content") or delta.get("reasoning")
+            if r_delta:
                 if t_first is None:
                     t_first = time.perf_counter()
-                reasoning_parts.append(delta["reasoning_content"])
+                reasoning_parts.append(r_delta)
             if delta.get("content"):
                 if t_first is None:
                     t_first = time.perf_counter()
@@ -713,7 +718,7 @@ def run_bfcl(
 def main():
     ap = argparse.ArgumentParser(description="Run GPQA Diamond, LiveCodeBench v6, and BFCL v3 against qwen4_fast /v1 server")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
-    ap.add_argument("--model", default="qwen4-35b-a3b")
+    ap.add_argument("--model", default="auto", help="Model ID or 'auto' to query /v1/models")
     ap.add_argument("--label", default="qwen4_fast")
     ap.add_argument("--benchmarks", default="gpqa,lcb,bfcl", help="Comma-separated subset of gpqa,lcb,bfcl")
     ap.add_argument("--reasoning-effort", default="high", choices=["xhigh", "high", "low", "off"])
@@ -729,6 +734,12 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="Optional smoke-test item limit (0 = full benchmark)")
     ap.add_argument("--out", required=True, help="Output JSON path")
     args = ap.parse_args()
+
+    if args.model == "auto":
+        with urllib.request.urlopen(args.base_url.rstrip("/") + "/models", timeout=15) as r:
+            mdata = json.loads(r.read().decode("utf-8"))
+        args.model = (mdata.get("data") or [{}])[0].get("id") or "qwen4-35b-a3b"
+        print(f"Auto-detected model ID: {args.model}", flush=True)
 
     selected = [b.strip().lower() for b in args.benchmarks.split(",") if b.strip()]
     out_p = Path(args.out)

@@ -1,0 +1,6 @@
+--- ptxas spill stores/loads (>0) ---
+ZERO_SPILL_STORES_LOADS_OK_SM89
+--- cuobjdump LOCAL>0 ---
+ZERO_LOCAL_OK_SM89
+--- cuobjdump STACK>0 ---
+ZERO_STACK_OK_SM89

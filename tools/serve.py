@@ -309,10 +309,11 @@ def build_default_engine_cmd(
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
     is_ud_iq4 = (track == "ud_iq4_xs")
+    default_static_seq = 32768 if (0 < vram_mb < 11000) else 65536
     if kv_mode:
         kv = kv_mode
     elif is_ud_iq4:
-        # 4-bit UD-IQ4_XS fits 100% of 10,240 experts in 24 GB VRAM (22.01 / 23.58 GiB) with INT8 KV!
+        # 4-bit UD-IQ4_XS fits 100% of 10,240 experts in 24 GB VRAM (20.77 / 23.56 GiB) with INT8 KV!
         kv = "bf16" if vram_mb >= 32000 else "int8"
     elif vram_mb >= 22000:
         kv = "bf16"
@@ -334,8 +335,8 @@ def build_default_engine_cmd(
         cmd.extend(["--max-seq", str(max_seq)])
         seq_label = str(max_seq)
     elif not dynamic_ctx:
-        cmd.extend(["--max-seq", "65536"])
-        seq_label = "65536"
+        cmd.extend(["--max-seq", str(default_static_seq)])
+        seq_label = str(default_static_seq)
     else:
         seq_label = "dynamic"
 
@@ -435,9 +436,14 @@ def coerce_param_value(raw_val: str, schema: Optional[Dict[str, Any]]) -> Any:
             pass
     if ptype == "number":
         try:
-            return float(stripped)
-        except ValueError:
-            pass
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
+                return parsed
+        except Exception:
+            try:
+                return float(stripped)
+            except ValueError:
+                pass
     if ptype in ("array", "object") or ptype is None:
         if stripped and stripped[0] in "[{\"0123456789-tfn":
             try:
@@ -506,39 +512,40 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
 
 
 class IncrementalDecoder:
-    """Safe streaming BPE decoder that avoids splitting multi-byte UTF-8 characters."""
+    """Safe O(1) streaming BPE decoder that avoids splitting multi-byte UTF-8 characters."""
 
     def __init__(self, tokenizer: Any):
         self.tokenizer = tokenizer
         self.ids: List[int] = []
-        self.emitted_text: str = ""
 
     def reset(self) -> None:
         self.ids.clear()
-        self.emitted_text = ""
+
+    def push_many(self, token_ids: List[int]) -> str:
+        if not token_ids:
+            return ""
+        self.ids.extend(token_ids)
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        # Hold back incomplete trailing UTF-8 sequence (replacement char), capping buffer at 8 tokens
+        if text.endswith("\ufffd") and len(self.ids) < 8:
+            return ""
+        self.ids.clear()
+        return text
 
     def push(self, token_id: int) -> str:
         self.ids.append(token_id)
-        full = self.tokenizer.decode(self.ids, skip_special_tokens=False)
-        # Hold back incomplete trailing UTF-8 sequence (replacement char)
-        if full.endswith("\ufffd"):
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        if text.endswith("\ufffd") and len(self.ids) < 8:
             return ""
-        if full.startswith(self.emitted_text):
-            delta = full[len(self.emitted_text):]
-            self.emitted_text = full
-            return delta
-        self.emitted_text = full
-        return full
+        self.ids.clear()
+        return text
 
     def flush(self) -> str:
         if not self.ids:
             return ""
-        full = self.tokenizer.decode(self.ids, skip_special_tokens=False)
-        if full.startswith(self.emitted_text):
-            delta = full[len(self.emitted_text):]
-            self.emitted_text = full
-            return delta
-        return ""
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        self.ids.clear()
+        return text
 
 
 def default_kv_stats(dynamic_ctx: bool = False) -> Dict[str, Any]:
@@ -978,6 +985,7 @@ class ServerContext:
                 "xhigh": "xhigh",
             }.get(effort.strip().lower(), effort.strip().lower())
         enable_thinking = ctk.get("enable_thinking")
+        preserve_thinking = ctk.get("preserve_thinking")
 
         kwargs: Dict[str, Any] = {
             "add_generation_prompt": True,
@@ -985,6 +993,8 @@ class ServerContext:
         }
         if tools:
             kwargs["tools"] = tools
+        if preserve_thinking is not None:
+            kwargs["preserve_thinking"] = bool(preserve_thinking)
 
         if enable_thinking is False or effort == "off":
             kwargs["enable_thinking"] = False
@@ -1041,6 +1051,9 @@ class LightweightQwen4Tokenizer:
         tid = self._tok.token_to_id(tok_str)
         return int(tid) if tid is not None else -1
 
+    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        return [int(x) for x in self._tok.encode(text, add_special_tokens=add_special_tokens).ids]
+
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)
 
@@ -1052,21 +1065,30 @@ class LightweightQwen4Tokenizer:
         tokenize: bool = True,
         enable_thinking: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        preserve_thinking: Optional[bool] = None,
         **_extra: Any,
     ) -> Any:
-        rendered = self._tpl.render(
+        tpl_kwargs: Dict[str, Any] = dict(
             messages=messages,
             tools=tools or [],
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
         )
+        if preserve_thinking is not None:
+            tpl_kwargs["preserve_thinking"] = preserve_thinking
+        rendered = self._tpl.render(**tpl_kwargs)
         if not tokenize:
             return rendered
         return self._tok.encode(rendered, add_special_tokens=False).ids
 
 
 def load_qwen4_tokenizer(tok_dir: Path) -> Any:
+    if (tok_dir / "tokenizer.json").is_file() and (tok_dir / "chat_template.jinja").is_file():
+        try:
+            return LightweightQwen4Tokenizer(tok_dir)
+        except Exception:
+            pass
     try:
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
@@ -2260,8 +2282,43 @@ def make_handler(ctx: ServerContext):
                     if hit_stop_string:
                         # Drain remaining engine tokens cleanly so pipe stays synced
                         continue
+                    batch_think: List[int] = []
+                    batch_content: List[int] = []
+
+                    def flush_batches() -> None:
+                        nonlocal just_left_think, emitted_content_so_far, hit_stop_string
+                        if batch_think:
+                            piece = think_dec.push_many(batch_think)
+                            batch_think.clear()
+                            if piece:
+                                emit_delta({"reasoning_content": piece})
+                        if batch_content and not hit_stop_string:
+                            piece = content_dec.push_many(batch_content)
+                            batch_content.clear()
+                            if just_left_think and piece:
+                                piece = piece.lstrip("\n")
+                                if piece:
+                                    just_left_think = False
+                            if piece:
+                                if stop_strings:
+                                    cand = emitted_content_so_far + piece
+                                    cut_at = None
+                                    for ss in stop_strings:
+                                        pos = cand.find(ss)
+                                        if pos != -1 and (cut_at is None or pos < cut_at):
+                                            cut_at = pos
+                                    if cut_at is not None:
+                                        safe_tail = cand[len(emitted_content_so_far):cut_at]
+                                        if safe_tail:
+                                            emit_delta({"content": safe_tail})
+                                        hit_stop_string = True
+                                        return
+                                    emitted_content_so_far = cand
+                                emit_delta({"content": piece})
+
                     for tid in payload:
                         if tid in ctx.stop_ids:
+                            flush_batches()
                             hit_eos_token = True
                             continue
                         if in_tool:
@@ -2286,9 +2343,11 @@ def make_handler(ctx: ServerContext):
                             continue
 
                         if tid == ctx.id_think_start:
+                            flush_batches()
                             in_think = True
                             continue
                         if tid == ctx.id_think_end and in_think:
+                            flush_batches()
                             rem = think_dec.flush()
                             if rem:
                                 emit_delta({"reasoning_content": rem})
@@ -2297,6 +2356,7 @@ def make_handler(ctx: ServerContext):
                             just_left_think = True
                             continue
                         if tid == ctx.id_tc_start:
+                            flush_batches()
                             rem = content_dec.flush()
                             if rem:
                                 emit_delta({"content": rem})
@@ -2306,31 +2366,10 @@ def make_handler(ctx: ServerContext):
                             continue
 
                         if in_think:
-                            piece = think_dec.push(tid)
-                            if piece:
-                                emit_delta({"reasoning_content": piece})
+                            batch_think.append(tid)
                         else:
-                            piece = content_dec.push(tid)
-                            if just_left_think and piece:
-                                piece = piece.lstrip("\n")
-                                if piece:
-                                    just_left_think = False
-                            if piece:
-                                if stop_strings:
-                                    cand = emitted_content_so_far + piece
-                                    cut_at = None
-                                    for ss in stop_strings:
-                                        pos = cand.find(ss)
-                                        if pos != -1 and (cut_at is None or pos < cut_at):
-                                            cut_at = pos
-                                    if cut_at is not None:
-                                        safe_tail = cand[len(emitted_content_so_far):cut_at]
-                                        if safe_tail:
-                                            emit_delta({"content": safe_tail})
-                                        hit_stop_string = True
-                                        break
-                                emitted_content_so_far += piece
-                                emit_delta({"content": piece})
+                            batch_content.append(tid)
+                    flush_batches()
 
                 # Flush decoders & unclosed tool call if any
                 if in_think:

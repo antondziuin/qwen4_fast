@@ -364,7 +364,7 @@ if [[ "$(uname -s)" == "Darwin" ]] && { [[ "$(uname -m)" == "arm64" ]] || [[ "$(
 else
   export PATH="/usr/local/cuda/bin:${PATH}"
   if ! command -v nvidia-smi >/dev/null 2>&1; then
-    echo "ERROR: nvidia-smi not found. An NVIDIA CUDA GPU (12 GB+ VRAM) or Apple Silicon Mac (16 GB+) is required." >&2
+    echo "ERROR: nvidia-smi not found. An NVIDIA CUDA GPU (8 GB+ VRAM) or Apple Silicon Mac (16 GB+) is required." >&2
     exit 1
   fi
   # Respect CUDA_VISIBLE_DEVICES; otherwise pick the highest-VRAM NVIDIA GPU
@@ -397,10 +397,12 @@ PY
     export CUDA_VISIBLE_DEVICES="${GPU_IDX}"
   fi
   echo "  Device : ${GPU_NAME} (${VRAM_MB} MiB VRAM · sm_${SM_NUM})"
-  if (( VRAM_MB < 11000 )); then
-    echo "ERROR: Qwen4-35B-A3B requires at least 12 GB NVIDIA VRAM (detected ${VRAM_MB} MiB on ${GPU_NAME})." >&2
-    echo "       8 GB GPUs force >50% of MoE experts to stream over PCIe from system RAM and are not a fast tier." >&2
+  if (( VRAM_MB < 7000 )); then
+    echo "ERROR: Qwen4-35B-A3B requires at least 8 GB NVIDIA VRAM (detected ${VRAM_MB} MiB on ${GPU_NAME})." >&2
     exit 1
+  fi
+  if (( VRAM_MB < 11000 )); then
+    echo "  8 GB GPU tier detected (${VRAM_MB} MiB): hot-VRAM/cold-UVA IQ3_XXS with 32K INT8 KV (32 GB+ system RAM recommended)."
   fi
   if [[ "$TRACK" == "auto" ]]; then
     if (( CC_MAJOR >= 12 && VRAM_MB >= 28000 )); then
@@ -664,12 +666,20 @@ if (( SKIP_RUN == 0 || RUN_BENCH == 1 )); then
       MODEL_FILE="${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq"
       if (( VRAM_MB >= 22000 )); then
         KV_MODE="bf16"
+        BENCH_SEQ=65536
       elif (( VRAM_MB >= 15000 )); then
         KV_MODE="int8"
-      else
+        BENCH_SEQ=65536
+      elif (( VRAM_MB >= 11000 )); then
         KV_MODE="int8"
+        BENCH_SEQ=65536
         EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
         echo "  12 GB tier detected: enabling hot-VRAM expert profile (11.63 GiB VRAM)."
+      else
+        KV_MODE="int8"
+        BENCH_SEQ=32768
+        EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
+        echo "  8 GB tier detected: enabling hot-VRAM/cold-UVA expert profile + 32K INT8 KV."
       fi
     fi
     "${PY_BIN}" tools/bench_iq_3090_4070.py \
@@ -678,7 +688,7 @@ if (( SKIP_RUN == 0 || RUN_BENCH == 1 )); then
       --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
       --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \
       --tokenizer "${MODELS_DIR}/tokenizer-compat" \
-      --mode both --max-seq 65536 --kv "${KV_MODE}" --profile-step \
+      --mode both --max-seq "${BENCH_SEQ:-65536}" --kv "${KV_MODE}" --profile-step \
       "${EXTRA_ARGS[@]}"
   fi
 fi

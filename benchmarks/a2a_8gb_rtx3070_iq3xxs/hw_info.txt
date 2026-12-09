@@ -1,0 +1,13 @@
+name, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, clocks.max.graphics [MHz], clocks.max.memory [MHz], power.limit [W]
+NVIDIA GeForce RTX 3070, 8192 MiB, 1, 16, 2100 MHz, 7001 MHz, 300.00 W
+CPU(s):                                  32
+On-line CPU(s) list:                     0-31
+Model name:                              AMD EPYC 7302P 16-Core Processor
+NUMA node(s):                            4
+NUMA node0 CPU(s):                       0-3,16-19
+NUMA node1 CPU(s):                       4-7,20-23
+NUMA node2 CPU(s):                       8-11,24-27
+NUMA node3 CPU(s):                       12-15,28-31
+               total        used        free      shared  buff/cache   available
+Mem:           125Gi       4.0Gi        55Gi        21Mi        66Gi       122Gi
+Swap:          8.0Gi        59Mi       7.9Gi

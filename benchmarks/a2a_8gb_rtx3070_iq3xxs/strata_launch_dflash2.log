@@ -1,0 +1,195 @@
+    Checking the engine for Qwen Qwen4-35B-A3B…
+    Qwen Qwen4-35B-A3B needs its own engine. It downloads separately, and the Strata engine stays as it is.
+    Downloading the engine for Qwen Qwen4-35B-A3B 0.1.77 (718 MB)
+    Downloading the engine for Qwen Qwen4-35B-A3B… 0%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 2%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 6%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 7%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 11%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 15%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 19%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 23%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 27%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 29%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 32%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 35%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 37%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 40%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 43%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 45%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 46%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 48%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 50%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 52%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 54%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 56%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 57%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 59%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 60%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 61%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 62%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 63%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 65%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 66%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 67%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 68%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 69%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 70%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 71%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 72%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 73%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 74%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 75%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 76%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 77%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 78%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 79%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 80%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 82%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 83%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 84%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 85%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 86%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 88%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 89%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 90%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 92%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 93%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 94%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 96%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 97%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 99%
+    Downloading the engine for Qwen Qwen4-35B-A3B… 100%
+    Unpacking 0.1.77 linux-x86_64-cuda-cuda13
+    Checking the package signature and every file
+    Test-starting the engine for Qwen Qwen4-35B-A3B 0.1.77
+    Engine for Qwen Qwen4-35B-A3B 0.1.77 (cuda) is installed.
+    Getting Qwen Qwen4-35B-A3B GSQ-RCO-IQ3_XXS ready (a download may be large; it continues where it stopped if interrupted)…
+    Getting your model ready
+    Checking your computer
+    Getting the helper packages ready
+    Checking the engine for this PC
+    Getting the model files: 0.0 of 38.2 GB
+    Downloading the model files: 0.4 of 38.2 GB
+    Downloading the model files: 4.3 of 38.2 GB
+    Downloading the model files: 8.3 of 38.2 GB
+    Downloading the model files: 12.4 of 38.2 GB
+    Checking the files downloaded so far (15.5 of 38.2 GB); the download goes on after it
+    Downloading the model files: 15.9 of 38.2 GB
+    Downloading the model files: 19.8 of 38.2 GB
+    Downloading the model files: 23.7 of 38.2 GB
+    Downloading the model files: 27.6 of 38.2 GB
+    Downloading the model files: 31.7 of 38.2 GB
+    Downloading the model files: 35.2 of 38.2 GB
+    Checking the files downloaded so far (37.3 of 38.2 GB); the download goes on after it
+    Downloading the picture reader: 37.7 of 38.2 GB
+    Checking that the model files are complete (a few minutes for a big model; nothing is downloaded): 38.2 of 38.2 GB
+    The model files are on this computer; checking them
+    The model files are on this computer; checking them (still working, 30 s so far)
+    The model files are on this computer; checking them
+    Preparing the model data for the engine (one time)
+    The model files are on this computer; checking them
+    Saving the model's settings
+    Qwen Qwen4-35B-A3B GSQ-RCO-IQ3_XXS is ready.
+    Downloading the DFlash2 drafter (0.79 GB, once)…
+    Downloading the DFlash2 drafter… 0.00 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.01 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.02 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.03 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.04 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.05 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.06 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.07 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.08 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.09 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.10 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.11 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.12 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.13 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.14 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.15 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.16 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.17 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.18 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.19 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.20 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.21 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.22 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.23 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.24 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.25 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.26 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.27 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.28 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.29 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.30 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.31 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.32 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.33 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.34 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.35 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.36 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.37 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.38 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.39 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.40 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.41 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.42 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.43 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.44 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.45 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.46 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.47 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.48 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.49 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.50 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.51 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.52 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.53 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.54 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.55 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.56 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.57 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.58 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.59 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.60 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.61 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.62 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.63 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.64 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.65 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.66 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.67 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.68 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.69 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.70 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.71 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.72 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.73 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.74 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.75 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.76 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.77 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.78 of 0.79 GB
+    Downloading the DFlash2 drafter… 0.79 of 0.79 GB
+    Downloading the DFlash2 drafter…
+    Packing the DFlash2 drafter for the engine…
+    Preparing the DFlash2 drafter's smaller selector…
+    The DFlash2 drafter's smaller selector is ready.
+    The DFlash2 drafter is ready.
+    Writing this launch's settings…
+    Settings are saved.
+    Starting the engine and loading the model. The first start can take a few minutes.
+    Loading the model… 15 s
+    Loading the model… 30 s
+    The model is loaded and answering.
+    Ready: http://127.0.0.1:8080
+    Strata is serving.
+
+Strata is serving.
+  This computer  http://127.0.0.1:8080/v1
+  Anthropic apps http://127.0.0.1:8080   (Claude Code: ANTHROPIC_BASE_URL, no /v1 at the end)
+  Engine log     /root/.local/state/strata/launch/gsq-rco-iq3_xxs-32k.engine.log   (follow it: strata logs --follow)
+  Watch it:    strata monitor --url http://127.0.0.1:8080
+  Connect an app:  strata connect opencode      Stop:  strata launch --stop
+  To keep these settings for next time, add --save-preset NAME.

@@ -1,0 +1,2 @@
+name, memory.used [MiB], memory.total [MiB], clocks.current.graphics [MHz], clocks.current.memory [MHz], power.draw [W], temperature.gpu
+NVIDIA GeForce RTX 5090, 27200 MiB, 32607 MiB, 2437 MHz, 13801 MHz, 85.14 W, 44

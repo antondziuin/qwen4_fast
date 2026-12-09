@@ -13,7 +13,7 @@ export interface GpuBenchmark {
   category: 'consumer' | 'workstation' | 'apple_silicon';
   vramGb: number;
   vramLabel: string;
-  vramTier: '12gb' | '16gb' | '24gb' | '32gb+' | 'mac';
+  vramTier: '8gb' | '12gb' | '16gb' | '24gb' | '32gb+' | 'mac';
   arch: string;
   powerW: number | null;
   quant: string;

@@ -684,25 +684,27 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
     for (int t = 0; t < B_TOK; ++t) {
         const block_q8_1* bx = x_q8 + t * x_stride_blk + kbx * 8 + sub8;
         int sumi0 = 0, sumi1 = 0;
-        float sumf0 = 0.0f, sumf1 = 0.0f;
+        float sumy_f[4];
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int u0 = get_int_b4(bx->qs, 2*l + 0);
             const int u1 = get_int_b4(bx->qs, 2*l + 1);
             int sumy = __dp4a(u0, 0x01010101, 0);
             sumy     = __dp4a(u1, 0x01010101, sumy);
+            sumy_f[l] = (float)sumy;
             if (l < 2) {
                 sumi0  = __dp4a(g0[l], u0, sumi0);
                 sumi0  = __dp4a(g1[l], u1, sumi0);
-                sumf0 += delta[l] * (float)sumy;
             } else {
                 sumi1  = __dp4a(g0[l], u0, sumi1);
                 sumi1  = __dp4a(g1[l], u1, sumi1);
-                sumf1 += delta[l] * (float)sumy;
             }
         }
         float d8 = __low2float(bx->ds);
-        acc[t] += d8 * (((float)sumi0 + sumf0) * sc0 + ((float)sumi1 + sumf1) * sc1);
+        float sf0 = fmaf(delta[1], sumy_f[1], delta[0] * sumy_f[0]);
+        float sf1 = fmaf(delta[3], sumy_f[3], delta[2] * sumy_f[2]);
+        float inner = fmaf((float)sumi1 + sf1, sc1, ((float)sumi0 + sf0) * sc0);
+        acc[t] = fmaf(d8, inner, acc[t]);
     }
 }
 
