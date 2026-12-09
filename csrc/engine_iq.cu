@@ -331,6 +331,7 @@ struct Qwen4IQEngine {
     bool  qsa_f16tc_v2        = true; // Phase 8 (Exp 8.2a): 128-th half-warp parallel softmax + 4-barrier QSA FP16-TC prefill
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
+    bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -384,17 +385,34 @@ struct Qwen4IQEngine {
         return dynamic_ctx ? kv_mgr.max_total_tokens() : max_seq;
     }
 
+    int desired_idx_batch(int cap_g) const {
+        if (!dynamic_ctx) return (cap_g <= 32768) ? 64 : 16;
+        if (!idx_batch64) return 16;
+        // Startup <=16K (4096 groups): 64 * 4096 * 4B = 1 MiB (zero VRAM cost vs baseline -> 0 experts lost!).
+        // On growth (>16K): target <=16 MiB d_qsa_scores while maximizing batch reuse & TopK SM occupancy:
+        //   32K (8192g) -> 512 (1 pass!), 64K (16384g) -> 256 (2 passes!), 128K (32768g) -> 128 (4 passes!),
+        //   256K (65536g) -> 64 (8 passes!), 512K (131072g) -> 32 (16 passes!), 1M (262144g) -> 16.
+        if (cap_g <= 4096) return 64;
+        int b = 4194304 / std::max(cap_g, 1); // 16 MiB / (cap_g * 4B)
+        b = (b / 16) * 16;
+        if (b < 16)  b = 16;
+        if (b > 512) b = 512;
+        return b;
+    }
+
     void ensure_scores_capacity(int needed_tokens) {
         int needed_groups = (needed_tokens + 3) / 4;
         if (needed_groups <= scores_cap_groups) return;
-        int new_cap = (scores_cap_groups > 0) ? scores_cap_groups : 16384;
+        int new_cap = (scores_cap_groups > 0) ? scores_cap_groups : (idx_batch64 ? 4096 : 16384);
+        int grow_mul = idx_batch64 ? 2 : 4;
         while (new_cap < needed_groups && new_cap < max_groups) {
-            new_cap = std::min(max_groups, new_cap * 4);
+            new_cap = std::min(max_groups, new_cap * grow_mul);
         }
         if (new_cap < needed_groups) new_cap = needed_groups;
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (d_qsa_scores) CUDA_CHECK(cudaFree(d_qsa_scores));
         scores_cap_groups = new_cap;
+        idx_batch = desired_idx_batch(scores_cap_groups);
         CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
         if (graphs_captured) capture_graphs(false);
     }
@@ -1594,14 +1612,14 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_ple_gvn, (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_block_out, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
 
-        // Score buffer: static allocates max_groups; dynamic starts at min(max_groups, 16384) (64K tok = 1 MiB) and grows 4x!
+        // Score buffer: static allocates max_groups; dynamic starts at 1 MiB (4096g*64 when idx_batch64, else 16384g*16) and grows on demand!
         if (dynamic_ctx) {
-            scores_cap_groups = std::min(max_groups, 16384);
-            idx_batch = 16;
+            scores_cap_groups = std::min(max_groups, idx_batch64 ? 4096 : 16384);
+            idx_batch = desired_idx_batch(scores_cap_groups);
             CUDA_CHECK(cudaHostAlloc(&h_topk_stage, (size_t)std::max(C, max_verify_T) * 512 * sizeof(int), cudaHostAllocDefault));
         } else {
             scores_cap_groups = max_groups;
-            idx_batch = (max_groups <= 32768) ? 64 : 16;
+            idx_batch = desired_idx_batch(scores_cap_groups);
         }
         CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
         size_t max_part_slots = std::max<size_t>({(size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1, (size_t)8 * 16 * 32});
@@ -2190,7 +2208,8 @@ struct Qwen4IQEngine {
                         for (int q0 = 0; q0 < B; q0 += idx_batch) {
                             int qb = std::min(idx_batch, B - q0);
                             int n_q8 = (qb + 7) / 8;
-                            int n_sp = (n_q8 >= 4) ? 64 : 128;
+                            int n_sp = idx_batch64 ? std::max(8, std::min(128, 512 / std::max(n_q8, 1)))
+                                                   : ((n_q8 >= 4) ? 64 : 128);
                             if (gather_idx_imm) {
                                 k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
                                     d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
@@ -3493,6 +3512,7 @@ int main(int argc, char** argv) {
     bool  qsa_f16tc_v2        = true; // Phase 8 (Exp 8.2a): 128-th half-warp parallel softmax + 4-barrier QSA FP16-TC prefill
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
+    bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3560,6 +3580,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-qsa-f16tc-v2")   qsa_f16tc_v2  = false;
         else if (a == "--no-pf-half-fuse")   pf_half_fuse  = false;
         else if (a == "--no-bf16-mmv512")    bf16_mmv512   = false;
+        else if (a == "--no-idx-batch64")    idx_batch64   = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3619,6 +3640,7 @@ int main(int argc, char** argv) {
     eng.qsa_f16tc_v2    = qsa_f16tc_v2;
     eng.pf_half_fuse    = pf_half_fuse;
     eng.bf16_mmv512     = bf16_mmv512;
+    eng.idx_batch64     = idx_batch64;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
