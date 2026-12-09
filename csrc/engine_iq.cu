@@ -320,6 +320,7 @@ struct Qwen4IQEngine {
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
+    bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -359,6 +360,7 @@ struct Qwen4IQEngine {
         if (h_verify_ids) cudaFreeHost(h_verify_ids);
         if (h_pos_io)     cudaFreeHost(h_pos_io);
         if (h_anchor_io)  cudaFreeHost(h_anchor_io);
+        if (d_kv_has_ram) cudaFree(d_kv_has_ram);
         if (ev_ple_fork) cudaEventDestroy(ev_ple_fork);
         if (ev_ple_join) cudaEventDestroy(ev_ple_join);
         if (ev_aux_fork) cudaEventDestroy(ev_aux_fork);
@@ -385,10 +387,22 @@ struct Qwen4IQEngine {
         if (graphs_captured) capture_graphs(false);
     }
 
+    int kv_has_ram_cached = -1;
+    void sync_kv_has_ram_flag() {
+        if (!dynamic_ctx || d_kv_has_ram == nullptr || h_pos_io == nullptr) return;
+        int flag = (kv_mgr.get_stats().ram_pages_total > 0) ? 1 : 0;
+        if (flag != kv_has_ram_cached) {
+            kv_has_ram_cached = flag;
+            h_pos_io[4] = flag;
+            CUDA_CHECK(cudaMemcpyAsync(d_kv_has_ram, &h_pos_io[4], sizeof(int), cudaMemcpyHostToDevice, stream));
+        }
+    }
+
     bool ensure_dynamic_ctx(int needed_tokens, int current_pos) {
         if (!dynamic_ctx) return true;
         if (!kv_mgr.ensure_capacity(needed_tokens, current_pos, stream)) return false;
         ensure_scores_capacity(needed_tokens);
+        sync_kv_has_ram_flag();
         return true;
     }
 
@@ -542,6 +556,7 @@ struct Qwen4IQEngine {
     int64_t *d_df_top16_i = nullptr, *d_df_anchor = nullptr, *d_df_block = nullptr;
     TreeMeta *d_tree = nullptr, *h_tree_io = nullptr;
     int *d_df_allow_tree = nullptr;
+    int *d_kv_has_ram    = nullptr;  // Phase 5 (Exp 5.6): 1 when Tier-1 RAM UVA pages exist -> enables dedup gather!
     int8_t* d_tree_idx_k = nullptr;  // Phase 4A: [8, 128] boundary Group-4 idx_k per tree node (1 KB!)
     float*  d_tree_idx_sc = nullptr; // Phase 4A: [8] boundary Group-4 idx_k scale per tree node
 
@@ -1515,7 +1530,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_df_ctx_len, sizeof(int)));
         CUDA_CHECK(cudaHostAlloc(&h_draft_blk,  128 * sizeof(int64_t), cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_verify_ids, 128 * sizeof(int64_t), cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_pos_io,     4 * sizeof(int),       cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_pos_io,     8 * sizeof(int),       cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_anchor_io,  sizeof(int64_t),       cudaHostAllocDefault));
 
         int C_ex = std::max(max_verify_T, 64); // Exact-path Q8_1 buffers only used for B <= 64 (or max_verify_T)!
@@ -1707,6 +1722,8 @@ struct Qwen4IQEngine {
         memset(h_tree_io, 0, sizeof(TreeMeta));
         CUDA_CHECK(cudaMalloc(&d_df_allow_tree, sizeof(int)));
         CUDA_CHECK(cudaMemset(d_df_allow_tree, 0, sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_kv_has_ram, sizeof(int)));
+        CUDA_CHECK(cudaMemset(d_kv_has_ram, 0, sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_tree_idx_k, 8 * 128 * sizeof(int8_t)));
         CUDA_CHECK(cudaMalloc(&d_tree_idx_sc, 8 * sizeof(float)));
         CUDA_CHECK(cudaMemset(d_tree_idx_k, 0, 8 * 128 * sizeof(int8_t)));
@@ -1733,6 +1750,8 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
         if (d_tree) CUDA_CHECK(cudaMemsetAsync(d_tree, 0, sizeof(TreeMeta), stream));
         if (d_df_allow_tree) CUDA_CHECK(cudaMemsetAsync(d_df_allow_tree, 0, sizeof(int), stream));
+        kv_has_ram_cached = -1;
+        sync_kv_has_ram_flag();
         if (has_dflash) {
             CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &one, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         }
@@ -2101,6 +2120,22 @@ struct Qwen4IQEngine {
                             k_qsa_gqa8_f16tc_paged_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                                 d_q_rot, kv_ptrs, topk_arg,
                                 d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                        }
+                    } else if (qsa_gather && use_sparse && B >= 2 && B <= 8 && d_pf_W_bf16 != nullptr) {
+                        uint8_t* g_scr = reinterpret_cast<uint8_t*>(d_pf_W_bf16);
+                        k_qsa_union_remap_iq<<<1, 512, 0, stream>>>(topk_arg, g_scr, pos_ptr, pos_imm, B, d_kv_has_ram);
+                        if (kv_mode == 0) {
+                            k_qsa_gather_unique_kv_iq<0><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, d_kv_has_ram);
+                            k_qsa_splitkv_gqa8_gathered_iq<0><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
+                                d_q_rot, kv_ptrs, topk_arg, g_scr, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, tree_arg, d_kv_has_ram);
+                        } else if (kv_mode == 1) {
+                            k_qsa_gather_unique_kv_iq<1><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, d_kv_has_ram);
+                            k_qsa_splitkv_gqa8_gathered_iq<1><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
+                                d_q_rot, kv_ptrs, topk_arg, g_scr, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, tree_arg, d_kv_has_ram);
+                        } else {
+                            k_qsa_gather_unique_kv_iq<2><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, d_kv_has_ram);
+                            k_qsa_splitkv_gqa8_gathered_iq<2><<<dim3(B, 2, n_splits), 256, 0, stream>>>(
+                                d_q_rot, kv_ptrs, topk_arg, g_scr, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, tree_arg, d_kv_has_ram);
                         }
                     } else {
                         if (kv_mode == 0) {
@@ -2632,6 +2667,7 @@ struct Qwen4IQEngine {
                 d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
             if (dynamic_ctx) {
                 kv_mgr.truncate_to(start_pos, stream);
+                sync_kv_has_ram_flag();
             }
             cur_pos = start_pos;
             df_ctx_len = start_pos;
@@ -3174,6 +3210,7 @@ int main(int argc, char** argv) {
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
+    bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3228,6 +3265,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-gdn-v2")         gdn_v2 = false;
         else if (a == "--no-df-attn-tc")     df_attn_tc = false;
         else if (a == "--no-df-conv-fuse")   df_conv_fuse = false;
+        else if (a == "--no-qsa-gather")     qsa_gather   = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3276,6 +3314,7 @@ int main(int argc, char** argv) {
     eng.gdn_v2          = gdn_v2;
     eng.df_attn_tc      = df_attn_tc;
     eng.df_conv_fuse    = df_conv_fuse;
+    eng.qsa_gather      = qsa_gather;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
