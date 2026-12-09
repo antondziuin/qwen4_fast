@@ -341,12 +341,27 @@ def build_default_engine_cmd(
 
 
 def normalize_messages_for_qwen4(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Normalize OpenAI messages so Qwen4's chat_template.jinja never trips on JSON-string tool args."""
+    """Normalize OpenAI/OpenCode messages so Qwen4's chat_template.jinja never trips on parts or tool args."""
     out: List[Dict[str, Any]] = []
     for raw in messages:
         msg = dict(raw)
-        if msg.get("content") is None:
+        content = msg.get("content")
+        if content is None:
             msg["content"] = ""
+        elif isinstance(content, list):
+            norm_parts = []
+            for part in content:
+                if isinstance(part, str):
+                    norm_parts.append({"type": "text", "text": part})
+                elif isinstance(part, dict):
+                    ptype = part.get("type")
+                    if ptype in ("text", "input_text", "output_text"):
+                        norm_parts.append({"type": "text", "text": str(part.get("text") or "")})
+                    elif ptype in ("image", "image_url", "video", "video_url", "audio", "audio_url"):
+                        norm_parts.append(part)
+                    elif "text" in part:
+                        norm_parts.append({"type": "text", "text": str(part.get("text") or "")})
+            msg["content"] = norm_parts if norm_parts else ""
         if msg.get("role") == "assistant" and msg.get("tool_calls"):
             fixed_calls = []
             for tc in msg["tool_calls"]:
@@ -2479,7 +2494,11 @@ def main() -> None:
         sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Run `{hint}` first.")
 
     if args.engine_cmd:
-        cmd = shlex.split(args.engine_cmd)
+        if os.name == "nt":
+            raw_parts = shlex.split(args.engine_cmd, posix=False)
+            cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in raw_parts]
+        else:
+            cmd = shlex.split(args.engine_cmd)
         backend_desc = f"custom ({cmd[0]})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"

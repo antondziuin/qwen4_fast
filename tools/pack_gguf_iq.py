@@ -41,6 +41,13 @@ GGML_I64     = 27
 GGML_IQ1_M   = 29
 GGML_BF16    = 30
 
+SUPPORTED_QUANT_TYPES = {
+    GGML_Q8_0, GGML_Q4_0, GGML_IQ4_NL, GGML_IQ4_XS,
+    GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+    GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ2_S, GGML_IQ2_XS, GGML_IQ2_XXS, GGML_IQ1_M,
+}
+SUPPORTED_DENSE_TYPES = SUPPORTED_QUANT_TYPES | {GGML_F32, GGML_BF16}
+
 GGML_INFO = {
     0:  ("F32",     1,   4),
     1:  ("F16",     1,   2),
@@ -359,10 +366,39 @@ def pack_target_gguf(gguf_path: str, out_path: str):
     r = GGUFReaderFast(gguf_path)
     w = Q4IQWriter(out_path)
 
-    def copy_gguf(src_name: str, dst_name: str):
+    def copy_gguf(src_name: str, dst_name: str, expect_f32: bool = False):
         dims, tt, _, _ = r.tensors[src_name]
         # Reverse GGUF (ne0, ne1, ...) -> C row-major [..., ne1, ne0]
         c_shape = list(reversed(dims))
+        if expect_f32:
+            if tt == GGML_F32:
+                w.add_raw(dst_name, r.get_view(src_name), tt, c_shape)
+                return
+            mv = r.get_view(src_name)
+            try:
+                if tt == GGML_F16:
+                    arr = np.frombuffer(mv, dtype=np.float16).astype(np.float32)
+                elif tt == GGML_BF16:
+                    u16 = np.frombuffer(mv, dtype=np.uint16).astype(np.uint32)
+                    arr = (u16 << np.uint32(16)).view(np.float32)
+                else:
+                    tname = GGML_INFO.get(tt, (f"type_{tt}",))[0]
+                    raise ValueError(f"Expected F32 for {src_name}, got unsupported {tname} ({tt})")
+                print(f"  [auto-convert] {src_name} ({GGML_INFO[tt][0]} -> F32, shape={c_shape})", flush=True)
+                w.add_raw(dst_name, np.ascontiguousarray(arr).tobytes(), GGML_F32, c_shape)
+            finally:
+                mv.release()
+            return
+        if tt == GGML_F16:
+            print(f"  [auto-convert] {src_name} (F16 -> BF16, shape={c_shape})", flush=True)
+            w.add_raw(dst_name, gguf_tensor_to_bf16_chunks(r.get_view(src_name), tt, c_shape), GGML_BF16, c_shape)
+            return
+        if tt not in SUPPORTED_DENSE_TYPES:
+            tname = GGML_INFO.get(tt, (f"type_{tt}",))[0]
+            raise ValueError(
+                f"Unsupported dense quant type {tname} ({tt}) for '{src_name}'. "
+                f"engine_iq supports F32/BF16 + 13 GGML quant types (not Q2_K/Q3_K/IQ1_S)."
+            )
         w.add_raw(dst_name, r.get_view(src_name), tt, c_shape)
 
     def copy_gguf_as_bf16(src_name: str, dst_name: str):
@@ -380,7 +416,7 @@ def pack_target_gguf(gguf_path: str, out_path: str):
     # cleanly dequantizes Unsloth/Bartowski F16/Q8_0/IQ4_NL/Q4_K/Q5_K/Q6_K/IQ4_XS tensors to BF16.
     copy_gguf_as_bf16("token_embd.weight",     "embed_tokens")
     copy_gguf("output.weight",                 "lm_head")
-    copy_gguf("output_hc_norm.weight",         "output_hc.norm")
+    copy_gguf("output_hc_norm.weight",         "output_hc.norm", expect_f32=True)
     copy_gguf_as_bf16("output_hc_down.weight", "output_hc.down")
     copy_gguf_as_bf16("output_hc_up.weight",   "output_hc.up")
 
@@ -394,18 +430,18 @@ def pack_target_gguf(gguf_path: str, out_path: str):
 
     copy_gguf_as_bf16("blk.1.ple_key.weight",   "ple.key_proj")
     copy_gguf_as_bf16("blk.1.ple_value.weight", "ple.value_proj")
-    copy_gguf("blk.1.ple_norm_key.weight",      "ple.norm_key")
-    copy_gguf("blk.1.ple_norm_query.weight",    "ple.norm_query")
-    copy_gguf("blk.1.ple_norm_conv.weight",     "ple.norm_conv")
+    copy_gguf("blk.1.ple_norm_key.weight",      "ple.norm_key", expect_f32=True)
+    copy_gguf("blk.1.ple_norm_query.weight",    "ple.norm_query", expect_f32=True)
+    copy_gguf("blk.1.ple_norm_conv.weight",     "ple.norm_conv", expect_f32=True)
     copy_gguf_as_bf16("blk.1.ple_conv1d.weight","ple.conv1d")
 
     for l in range(40):
         b = f"blk.{l}."
         # Hyper-connections (down_inject is already fused [260, 8192]!)
-        copy_gguf(b + "hc_attn_norm.weight",        f"L{l}.ahc.norm")
+        copy_gguf(b + "hc_attn_norm.weight",        f"L{l}.ahc.norm", expect_f32=True)
         copy_gguf(b + "hc_attn_down_inject.weight", f"L{l}.ahc.down_inj")
         copy_gguf(b + "hc_attn_up.weight",          f"L{l}.ahc.up")
-        copy_gguf(b + "hc_ffn_norm.weight",         f"L{l}.mhc.norm")
+        copy_gguf(b + "hc_ffn_norm.weight",         f"L{l}.mhc.norm", expect_f32=True)
         copy_gguf(b + "hc_ffn_down_inject.weight",  f"L{l}.mhc.down_inj")
         copy_gguf(b + "hc_ffn_up.weight",           f"L{l}.mhc.up")
 
@@ -413,18 +449,18 @@ def pack_target_gguf(gguf_path: str, out_path: str):
             # GDN layer
             copy_gguf(b + "attn_qkv_gate.weight",  f"L{l}.gdn.qkvz")
             copy_gguf(b + "ssm_beta_alpha.weight", f"L{l}.gdn.ba")
-            copy_gguf(b + "ssm_conv1d.weight",     f"L{l}.gdn.conv")
-            copy_gguf(b + "ssm_a",                 f"L{l}.gdn.neg_A")
-            copy_gguf(b + "ssm_dt.bias",           f"L{l}.gdn.dt_bias")
-            copy_gguf(b + "ssm_norm.weight",       f"L{l}.gdn.norm")
+            copy_gguf(b + "ssm_conv1d.weight",     f"L{l}.gdn.conv", expect_f32=True)
+            copy_gguf(b + "ssm_a",                 f"L{l}.gdn.neg_A", expect_f32=True)
+            copy_gguf(b + "ssm_dt.bias",           f"L{l}.gdn.dt_bias", expect_f32=True)
+            copy_gguf(b + "ssm_norm.weight",       f"L{l}.gdn.norm", expect_f32=True)
             copy_gguf(b + "ssm_out.weight",        f"L{l}.gdn.out")
         else:
             # QSA layer
             copy_gguf(b + "attn_q.weight",        f"L{l}.attn.q")
             copy_gguf(b + "attn_k.weight",        f"L{l}.attn.k")
             copy_gguf(b + "attn_v.weight",        f"L{l}.attn.v")
-            copy_gguf(b + "attn_q_norm.weight",   f"L{l}.attn.q_norm")
-            copy_gguf(b + "attn_k_norm.weight",   f"L{l}.attn.k_norm")
+            copy_gguf(b + "attn_q_norm.weight",   f"L{l}.attn.q_norm", expect_f32=True)
+            copy_gguf(b + "attn_k_norm.weight",   f"L{l}.attn.k_norm", expect_f32=True)
             copy_gguf(b + "attn_output.weight",   f"L{l}.attn.o")
             # Concatenate indexer.q_proj [512, 2048] + k_proj [128, 2048] -> [640, 2048] BF16
             q_dims, qt, _, _ = r.tensors[b + "indexer.q_proj.weight"]
@@ -432,12 +468,12 @@ def pack_target_gguf(gguf_path: str, out_path: str):
             q_chunks = gguf_tensor_to_bf16_chunks(r.get_view(b + "indexer.q_proj.weight"), qt, list(reversed(q_dims)))
             k_chunks = gguf_tensor_to_bf16_chunks(r.get_view(b + "indexer.k_proj.weight"), kt, list(reversed(k_dims)))
             w.add_raw(f"L{l}.attn.idx_qk", q_chunks + k_chunks, GGML_BF16, [640, 2048])
-            copy_gguf(b + "indexer.q_norm.weight", f"L{l}.attn.idx_qn")
-            copy_gguf(b + "indexer.k_norm.weight", f"L{l}.attn.idx_kn")
+            copy_gguf(b + "indexer.q_norm.weight", f"L{l}.attn.idx_qn", expect_f32=True)
+            copy_gguf(b + "indexer.k_norm.weight", f"L{l}.attn.idx_kn", expect_f32=True)
 
         # Router + Shared Expert
         copy_gguf(b + "ffn_gate_inp.weight",       f"L{l}.moe.router")
-        copy_gguf(b + "ffn_gate_inp_shexp.weight", f"L{l}.moe.sh_gate")
+        copy_gguf(b + "ffn_gate_inp_shexp.weight", f"L{l}.moe.sh_gate", expect_f32=True)
         copy_gguf(b + "ffn_gate_shexp.weight",     f"L{l}.moe.sh_g")
         copy_gguf(b + "ffn_up_shexp.weight",       f"L{l}.moe.sh_u")
         copy_gguf(b + "ffn_down_shexp.weight",     f"L{l}.moe.sh_d")
@@ -447,6 +483,13 @@ def pack_target_gguf(gguf_path: str, out_path: str):
         _, u_t, _, u_nb = r.tensors[b + "ffn_up_exps.weight"]
         _, d_t, _, d_nb = r.tensors[b + "ffn_down_exps.weight"]
         assert g_t == u_t, f"Layer {l} gate/up type mismatch: {g_t} vs {u_t}"
+        if g_t not in SUPPORTED_QUANT_TYPES or d_t not in SUPPORTED_QUANT_TYPES:
+            gt_name = GGML_INFO.get(g_t, (f"type_{g_t}",))[0]
+            dt_name = GGML_INFO.get(d_t, (f"type_{d_t}",))[0]
+            raise ValueError(
+                f"Layer {l} unsupported MoE quant type (gate/up={gt_name}, down={dt_name}). "
+                f"engine_iq supports the 13 GGML quant types in DISPATCH_GGML_TYPE (not Q2_K/Q3_K)."
+            )
         ge_sz = g_nb // 256
         ue_sz = u_nb // 256
         de_sz = d_nb // 256
