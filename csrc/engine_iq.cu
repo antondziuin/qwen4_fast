@@ -319,6 +319,7 @@ struct Qwen4IQEngine {
     bool  df_tree_sparse      = true; // Phase 4A: enable adaptive T=8 tree past 2051 tokens (sparse 2K..1M!)
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
+    bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -2484,8 +2485,12 @@ struct Qwen4IQEngine {
             }
             matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
-            k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
+            if (df_conv_fuse) {
+                k_df_grouped_conv_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_x, dl.post_norm, d_df_xn, nullptr);
+            } else {
+                k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
+                k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
+            }
 
             GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
             matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
@@ -2494,9 +2499,13 @@ struct Qwen4IQEngine {
             k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
             matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
             const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
-            k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+            if (df_conv_fuse) {
+                k_df_grouped_conv_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+            } else {
+                k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
+                k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+            }
         }
 
         // Wave 4: Coalesced INT8-TC DFlash2 Top-16 LM-Head (0.38 ms on Q4_0 copy, 0.58 ms on packed Q6_K!)
@@ -3164,6 +3173,7 @@ int main(int argc, char** argv) {
     bool  df_tree_sparse      = true; // Phase 4A: enable adaptive T=8 tree past 2051 tokens (sparse 2K..1M!)
     bool  gdn_v2              = true; // Phase 3B (Exp 3.2): inline qkvz_save + 256-th 1-bar GDN recurrence v2
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
+    bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3217,6 +3227,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-df-tree-sparse") df_tree_sparse = false;
         else if (a == "--no-gdn-v2")         gdn_v2 = false;
         else if (a == "--no-df-attn-tc")     df_attn_tc = false;
+        else if (a == "--no-df-conv-fuse")   df_conv_fuse = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3264,6 +3275,7 @@ int main(int argc, char** argv) {
     eng.df_tree_sparse  = df_tree_sparse;
     eng.gdn_v2          = gdn_v2;
     eng.df_attn_tc      = df_attn_tc;
+    eng.df_conv_fuse    = df_conv_fuse;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
