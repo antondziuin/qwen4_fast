@@ -1,4 +1,4 @@
-name: Build Release Binaries (Linux & Windows)
+name: Build & Publish Release Binaries (Linux, Windows & macOS)
 
 on:
   push:
@@ -12,28 +12,28 @@ permissions:
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA Toolkit 12.8 (compiler + cublas)
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '12.8.0'
-          sub-packages: '["cuda-nvcc", "cuda-cudart-dev", "libcublas-dev", "cuda-cccl"]'
-
-      - name: Compile multi-arch qwen4_fast_iq (sm_86 + sm_89 + sm_120) and Blackwell qwen4_fast (sm_120a)
+      - name: Compile multi-arch qwen4_fast_iq (sm_80 + sm_86 + sm_89 + sm_90 + sm_120) and Blackwell qwen4_fast (sm_120a)
         run: |
           export PATH="/usr/local/cuda/bin:${PATH}"
+          test -f csrc/sampling.cuh
           nvcc --version
-          nvcc -O3 -std=c++17 --use_fast_math \
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
+            -gencode arch=compute_80,code=sm_80 \
             -gencode arch=compute_86,code=sm_86 \
             -gencode arch=compute_89,code=sm_89 \
+            -gencode arch=compute_90,code=sm_90 \
             -gencode arch=compute_120,code=sm_120 \
             csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
-          nvcc -O3 -std=c++17 --use_fast_math \
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
             -gencode=arch=compute_120a,code=sm_120a \
             -Xcompiler -fopenmp \
             csrc/engine.cu -o qwen4_fast -lcudart
+          ls -lh qwen4_fast_iq qwen4_fast
           tar -czf qwen4_fast-linux-x86_64.tar.gz qwen4_fast_iq qwen4_fast
 
       - uses: actions/upload-artifact@v4
@@ -50,20 +50,23 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.8.0'
-          method: 'local'
-          sub-packages: '["nvcc_12.8", "cudart_12.8", "cublas_12.8", "cublas_dev_12.8"]'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
-      - name: Compile Windows fatbins (qwen4_fast_iq.exe + qwen4_fast.exe) and bundle CUDA runtime DLLs
+      - name: Compile multi-arch Windows fatbins (sm_80 + sm_86 + sm_89 + sm_90 + sm_120 + sm_120a)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if not exist csrc\sampling.cuh exit /b 1
           nvcc --version
-          nvcc -O3 -std=c++17 --use_fast_math ^
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc ^
+            -gencode arch=compute_80,code=sm_80 ^
             -gencode arch=compute_86,code=sm_86 ^
             -gencode arch=compute_89,code=sm_89 ^
+            -gencode arch=compute_90,code=sm_90 ^
             -gencode arch=compute_120,code=sm_120 ^
             csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe
-          nvcc -O3 -std=c++17 --use_fast_math ^
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc ^
             -gencode=arch=compute_120a,code=sm_120a ^
             csrc\engine.cu -o qwen4_fast.exe -lcudart
 
@@ -84,18 +87,121 @@ jobs:
           name: windows-x86_64
           path: qwen4_fast-windows-x86_64.zip
 
-  publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows]
-    runs-on: ubuntu-latest
+  build-macos:
+    runs-on: macos-15
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile native arm64 Metal 3.1 binary (qwen4_fast_metal)
+        run: |
+          make -f Makefile.metal
+          ls -lh qwen4_fast_metal
+          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: qwen4_fast-macos-arm64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+
+      - name: Assemble release assets, SHA256SUMS.txt & release-manifest.json
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          cp artifacts/linux-x86_64/qwen4_fast-linux-x86_64.tar.gz release_assets/
+          cp artifacts/windows-x86_64/qwen4_fast-windows-x86_64.zip release_assets/
+          cp artifacts/macos-arm64/qwen4_fast-macos-arm64.tar.gz release_assets/
+          cp install.sh deploy.ps1 release_assets/
+
+          (
+            cd release_assets
+            LC_ALL=C sha256sum \
+              deploy.ps1 \
+              install.sh \
+              qwen4_fast-linux-x86_64.tar.gz \
+              qwen4_fast-macos-arm64.tar.gz \
+              qwen4_fast-windows-x86_64.zip \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          assets_dir = Path("release_assets")
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["RELEASE_REPO"]
+          sha = os.environ["RELEASE_SHA"]
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          asset_names = [
+              "qwen4_fast-linux-x86_64.tar.gz",
+              "qwen4_fast-macos-arm64.tar.gz",
+              "qwen4_fast-windows-x86_64.zip",
+              "install.sh",
+              "deploy.ps1",
+              "SHA256SUMS.txt",
+          ]
+          assets = []
+          for name in asset_names:
+              fp = assets_dir / name
+              h = hashlib.sha256()
+              with fp.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              assets.append({
+                  "name": name,
+                  "size": fp.stat().st_size,
+                  "sha256": h.hexdigest(),
+                  "download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              })
+
+          manifest = {
+              "tag": tag,
+              "commit": sha,
+              "repository": repo,
+              "published_at": published_at,
+              "assets": assets,
+          }
+          (assets_dir / "release-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          echo "--- SHA256SUMS.txt ---"
+          cat release_assets/SHA256SUMS.txt
+          echo "--- release-manifest.json ---"
+          cat release_assets/release-manifest.json
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            artifacts/linux-x86_64/qwen4_fast-linux-x86_64.tar.gz
-            artifacts/windows-x86_64/qwen4_fast-windows-x86_64.zip
+            release_assets/qwen4_fast-linux-x86_64.tar.gz
+            release_assets/qwen4_fast-windows-x86_64.zip
+            release_assets/qwen4_fast-macos-arm64.tar.gz
+            release_assets/install.sh
+            release_assets/deploy.ps1
+            release_assets/SHA256SUMS.txt
+            release_assets/release-manifest.json

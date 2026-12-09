@@ -1,0 +1,3617 @@
+{
+  "label": "NVFP4_MXFP6_fp6",
+  "model": "qwen4-35b-a3b",
+  "base_url": "http://127.0.0.1:8080/v1",
+  "reasoning_effort": "high",
+  "bfcl_reasoning": "low",
+  "timestamp_utc": "2026-12-08T16:28:42Z",
+  "results": {
+    "gpqa_diamond": {
+      "benchmark": "GPQA-Diamond",
+      "passed": 149,
+      "total": 198,
+      "accuracy_pct": 75.25,
+      "avg_tps": 584.0,
+      "total_completion_tokens": 617053,
+      "wall_sec": 1064.2,
+      "details": [
+        {
+          "idx": 0,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 498,
+          "tps": 662.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 1,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 5555,
+          "tps": 528.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 2,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 842,
+          "tps": 854.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 3,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1207,
+          "tps": 778.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 4,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1137,
+          "tps": 768.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 5,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1121,
+          "tps": 699.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 6,
+          "gold": "C",
+          "pred": "A",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 578.0,
+          "finish": "length"
+        },
+        {
+          "idx": 7,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 6620,
+          "tps": 686.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 8,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 663,
+          "tps": 818.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 9,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 599.6,
+          "finish": "length"
+        },
+        {
+          "idx": 10,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 515.7,
+          "finish": "length"
+        },
+        {
+          "idx": 11,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 614,
+          "tps": 773.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 12,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1977,
+          "tps": 750.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 13,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 488,
+          "tps": 837.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 14,
+          "gold": "A",
+          "pred": "B",
+          "ok": false,
+          "tokens": 654,
+          "tps": 556.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 15,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1091,
+          "tps": 688.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 16,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 925,
+          "tps": 666.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 17,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 839,
+          "tps": 795.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 18,
+          "gold": "D",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 518.4,
+          "finish": "length"
+        },
+        {
+          "idx": 19,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1074,
+          "tps": 901.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 20,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1189,
+          "tps": 641.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 21,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1253,
+          "tps": 857.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 22,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1877,
+          "tps": 708.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 23,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 743,
+          "tps": 744.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 24,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1783,
+          "tps": 740.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 25,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1362,
+          "tps": 868.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 26,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 761,
+          "tps": 760.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 27,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 467,
+          "tps": 555.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 28,
+          "gold": "C",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 556.4,
+          "finish": "length"
+        },
+        {
+          "idx": 29,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 724,
+          "tps": 535.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 30,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 4031,
+          "tps": 696.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 31,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 691.4,
+          "finish": "length"
+        },
+        {
+          "idx": 32,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 977,
+          "tps": 768.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 33,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 476,
+          "tps": 607.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 34,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 540,
+          "tps": 690.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 35,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 774,
+          "tps": 773.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 36,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 746,
+          "tps": 670.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 37,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 581,
+          "tps": 753.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 38,
+          "gold": "B",
+          "pred": "D",
+          "ok": false,
+          "tokens": 768,
+          "tps": 650.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 39,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 783,
+          "tps": 569.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 40,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1668,
+          "tps": 566.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 41,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 3773,
+          "tps": 636.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 42,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1740,
+          "tps": 565.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 43,
+          "gold": "B",
+          "pred": "D",
+          "ok": false,
+          "tokens": 599,
+          "tps": 457.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 44,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1080,
+          "tps": 745.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 45,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 769,
+          "tps": 915.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 46,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 3420,
+          "tps": 664.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 47,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1688,
+          "tps": 625.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 48,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 446,
+          "tps": 469.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 49,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 572,
+          "tps": 578.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 50,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1753,
+          "tps": 688.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 51,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 736,
+          "tps": 766.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 52,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 885,
+          "tps": 732.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 53,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 672,
+          "tps": 838.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 54,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 705,
+          "tps": 793.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 55,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 730,
+          "tps": 562.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 56,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 521,
+          "tps": 670.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 57,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 662,
+          "tps": 580.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 58,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 6360,
+          "tps": 591.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 59,
+          "gold": "C",
+          "pred": "D",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 570.6,
+          "finish": "length"
+        },
+        {
+          "idx": 60,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 3703,
+          "tps": 444.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 61,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 719,
+          "tps": 612.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 62,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 851,
+          "tps": 521.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 63,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 647.0,
+          "finish": "length"
+        },
+        {
+          "idx": 64,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1791,
+          "tps": 518.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 65,
+          "gold": "A",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 619.5,
+          "finish": "length"
+        },
+        {
+          "idx": 66,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 595,
+          "tps": 525.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 67,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1447,
+          "tps": 631.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 68,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 587,
+          "tps": 506.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 69,
+          "gold": "C",
+          "pred": "A",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 524.7,
+          "finish": "length"
+        },
+        {
+          "idx": 70,
+          "gold": "B",
+          "pred": "C",
+          "ok": false,
+          "tokens": 918,
+          "tps": 530.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 71,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 727.4,
+          "finish": "length"
+        },
+        {
+          "idx": 72,
+          "gold": "B",
+          "pred": "A",
+          "ok": false,
+          "tokens": 992,
+          "tps": 476.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 73,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 413,
+          "tps": 557.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 74,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1952,
+          "tps": 676.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 75,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 926,
+          "tps": 612.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 76,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 571.3,
+          "finish": "length"
+        },
+        {
+          "idx": 77,
+          "gold": "A",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 574.7,
+          "finish": "length"
+        },
+        {
+          "idx": 78,
+          "gold": "C",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 556.6,
+          "finish": "length"
+        },
+        {
+          "idx": 79,
+          "gold": "D",
+          "pred": "C",
+          "ok": false,
+          "tokens": 2594,
+          "tps": 608.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 80,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1193,
+          "tps": 618.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 81,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1949,
+          "tps": 609.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 82,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 3045,
+          "tps": 636.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 83,
+          "gold": "B",
+          "pred": "A",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 547.1,
+          "finish": "length"
+        },
+        {
+          "idx": 84,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 2321,
+          "tps": 649.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 85,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 7577,
+          "tps": 433.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 86,
+          "gold": "D",
+          "pred": "A",
+          "ok": false,
+          "tokens": 1217,
+          "tps": 628.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 87,
+          "gold": "C",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 1100.4,
+          "finish": "length"
+        },
+        {
+          "idx": 88,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 521.4,
+          "finish": "length"
+        },
+        {
+          "idx": 89,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 6001,
+          "tps": 652.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 90,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1051,
+          "tps": 644.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 91,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1617,
+          "tps": 574.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 92,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 425,
+          "tps": 496.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 93,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 5838,
+          "tps": 587.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 94,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 2147,
+          "tps": 612.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 95,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 872,
+          "tps": 646.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 96,
+          "gold": "B",
+          "pred": "A",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 559.8,
+          "finish": "length"
+        },
+        {
+          "idx": 97,
+          "gold": "A",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 546.8,
+          "finish": "length"
+        },
+        {
+          "idx": 98,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 640.1,
+          "finish": "length"
+        },
+        {
+          "idx": 99,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1713,
+          "tps": 585.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 100,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1044,
+          "tps": 629.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 101,
+          "gold": "D",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 574.1,
+          "finish": "length"
+        },
+        {
+          "idx": 102,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 571.9,
+          "finish": "length"
+        },
+        {
+          "idx": 103,
+          "gold": "D",
+          "pred": "A",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 557.9,
+          "finish": "length"
+        },
+        {
+          "idx": 104,
+          "gold": "A",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 576.2,
+          "finish": "length"
+        },
+        {
+          "idx": 105,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1258,
+          "tps": 632.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 106,
+          "gold": "C",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 462.3,
+          "finish": "length"
+        },
+        {
+          "idx": 107,
+          "gold": "A",
+          "pred": "C",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 529.6,
+          "finish": "length"
+        },
+        {
+          "idx": 108,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 466.6,
+          "finish": "length"
+        },
+        {
+          "idx": 109,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 6282,
+          "tps": 572.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 110,
+          "gold": "D",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 436.5,
+          "finish": "length"
+        },
+        {
+          "idx": 111,
+          "gold": "D",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 580.2,
+          "finish": "length"
+        },
+        {
+          "idx": 112,
+          "gold": "C",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 477.0,
+          "finish": "length"
+        },
+        {
+          "idx": 113,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 562.2,
+          "finish": "length"
+        },
+        {
+          "idx": 114,
+          "gold": "C",
+          "pred": "A",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 541.9,
+          "finish": "length"
+        },
+        {
+          "idx": 115,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1333,
+          "tps": 615.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 116,
+          "gold": "A",
+          "pred": "B",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 528.5,
+          "finish": "length"
+        },
+        {
+          "idx": 117,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 668,
+          "tps": 609.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 118,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1877,
+          "tps": 678.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 119,
+          "gold": "C",
+          "pred": "B",
+          "ok": false,
+          "tokens": 680,
+          "tps": 644.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 120,
+          "gold": "D",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 541.2,
+          "finish": "length"
+        },
+        {
+          "idx": 121,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 614,
+          "tps": 674.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 122,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 926,
+          "tps": 598.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 123,
+          "gold": "D",
+          "pred": "C",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 514.3,
+          "finish": "length"
+        },
+        {
+          "idx": 124,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 652.9,
+          "finish": "length"
+        },
+        {
+          "idx": 125,
+          "gold": "A",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 450.6,
+          "finish": "length"
+        },
+        {
+          "idx": 126,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1054,
+          "tps": 694.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 127,
+          "gold": "B",
+          "pred": "C",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 574.1,
+          "finish": "length"
+        },
+        {
+          "idx": 128,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 3254,
+          "tps": 644.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 129,
+          "gold": "D",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 500.2,
+          "finish": "length"
+        },
+        {
+          "idx": 130,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1303,
+          "tps": 631.2,
+          "finish": "stop"
+        },
+        {
+          "idx": 131,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 6124,
+          "tps": 599.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 132,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1267,
+          "tps": 633.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 133,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 3557,
+          "tps": 588.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 134,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1022,
+          "tps": 721.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 135,
+          "gold": "C",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 457.7,
+          "finish": "length"
+        },
+        {
+          "idx": 136,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 3880,
+          "tps": 598.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 137,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1549,
+          "tps": 679.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 138,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 666,
+          "tps": 623.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 139,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 5235,
+          "tps": 611.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 140,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 3413,
+          "tps": 563.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 141,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 5751,
+          "tps": 504.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 142,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 8192,
+          "tps": 554.8,
+          "finish": "length"
+        },
+        {
+          "idx": 143,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 562.9,
+          "finish": "length"
+        },
+        {
+          "idx": 144,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 820,
+          "tps": 646.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 145,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 3628,
+          "tps": 542.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 146,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1073,
+          "tps": 691.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 147,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 663,
+          "tps": 766.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 148,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 867,
+          "tps": 744.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 149,
+          "gold": "A",
+          "pred": "B",
+          "ok": false,
+          "tokens": 1084,
+          "tps": 656.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 150,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1000,
+          "tps": 745.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 151,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1121,
+          "tps": 747.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 152,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 657,
+          "tps": 799.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 153,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 582,
+          "tps": 516.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 154,
+          "gold": "A",
+          "pred": "B",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 602.9,
+          "finish": "length"
+        },
+        {
+          "idx": 155,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 872,
+          "tps": 737.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 156,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 795,
+          "tps": 806.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 157,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 935,
+          "tps": 662.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 158,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 539,
+          "tps": 605.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 159,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 522,
+          "tps": 853.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 160,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1070,
+          "tps": 890.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 161,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 1370,
+          "tps": 770.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 162,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 3306,
+          "tps": 810.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 163,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 2358,
+          "tps": 833.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 164,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 618,
+          "tps": 900.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 165,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 505,
+          "tps": 793.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 166,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 494,
+          "tps": 1020.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 167,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 716,
+          "tps": 825.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 168,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 644,
+          "tps": 1023.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 169,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 463,
+          "tps": 528.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 170,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 622,
+          "tps": 916.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 171,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1176,
+          "tps": 698.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 172,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 6855,
+          "tps": 568.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 173,
+          "gold": "C",
+          "pred": "B",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 611.5,
+          "finish": "length"
+        },
+        {
+          "idx": 174,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1925,
+          "tps": 733.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 175,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1634,
+          "tps": 671.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 176,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1737,
+          "tps": 712.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 177,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 638,
+          "tps": 686.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 178,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1977,
+          "tps": 683.4,
+          "finish": "stop"
+        },
+        {
+          "idx": 179,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 876,
+          "tps": 959.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 180,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 452,
+          "tps": 824.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 181,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 522,
+          "tps": 823.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 182,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 878,
+          "tps": 881.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 183,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 753,
+          "tps": 778.1,
+          "finish": "stop"
+        },
+        {
+          "idx": 184,
+          "gold": "B",
+          "pred": null,
+          "ok": false,
+          "tokens": 8192,
+          "tps": 629.8,
+          "finish": "length"
+        },
+        {
+          "idx": 185,
+          "gold": "B",
+          "pred": "C",
+          "ok": false,
+          "tokens": 8192,
+          "tps": 543.2,
+          "finish": "length"
+        },
+        {
+          "idx": 186,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 658,
+          "tps": 917.9,
+          "finish": "stop"
+        },
+        {
+          "idx": 187,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 669,
+          "tps": 899.3,
+          "finish": "stop"
+        },
+        {
+          "idx": 188,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 1270,
+          "tps": 791.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 189,
+          "gold": "B",
+          "pred": "B",
+          "ok": true,
+          "tokens": 1977,
+          "tps": 795.6,
+          "finish": "stop"
+        },
+        {
+          "idx": 190,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 381,
+          "tps": 813.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 191,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 371,
+          "tps": 740.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 192,
+          "gold": "A",
+          "pred": "A",
+          "ok": true,
+          "tokens": 1003,
+          "tps": 752.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 193,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 639,
+          "tps": 916.0,
+          "finish": "stop"
+        },
+        {
+          "idx": 194,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 817,
+          "tps": 787.8,
+          "finish": "stop"
+        },
+        {
+          "idx": 195,
+          "gold": "D",
+          "pred": "D",
+          "ok": true,
+          "tokens": 638,
+          "tps": 878.7,
+          "finish": "stop"
+        },
+        {
+          "idx": 196,
+          "gold": "D",
+          "pred": "A",
+          "ok": false,
+          "tokens": 3120,
+          "tps": 559.5,
+          "finish": "stop"
+        },
+        {
+          "idx": 197,
+          "gold": "C",
+          "pred": "C",
+          "ok": true,
+          "tokens": 801,
+          "tps": 747.1,
+          "finish": "stop"
+        }
+      ]
+    },
+    "livecodebench_v6": {
+      "benchmark": "LiveCodeBench-v6",
+      "passed": 84,
+      "total": 175,
+      "pass1_pct": 48.0,
+      "by_difficulty": {
+        "easy": {
+          "passed": 43,
+          "total": 43,
+          "pct": 100.0
+        },
+        "hard": {
+          "passed": 10,
+          "total": 80,
+          "pct": 12.5
+        },
+        "medium": {
+          "passed": 31,
+          "total": 52,
+          "pct": 59.6
+        }
+      },
+      "avg_tps": 598.3,
+      "total_completion_tokens": 764773,
+      "wall_sec": 1322.8,
+      "details": [
+        {
+          "idx": 0,
+          "id": "abc387_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 226,
+          "tps": 768.5
+        },
+        {
+          "idx": 1,
+          "id": "abc387_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "rte_tc0",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 661.0
+        },
+        {
+          "idx": 2,
+          "id": "abc387_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 95,
+          "tps": 1205.7
+        },
+        {
+          "idx": 3,
+          "id": "abc387_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 2048,
+          "tps": 771.0
+        },
+        {
+          "idx": 4,
+          "id": "abc388_d",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 5402,
+          "tps": 654.0
+        },
+        {
+          "idx": 5,
+          "id": "abc388_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 204,
+          "tps": 1100.5
+        },
+        {
+          "idx": 6,
+          "id": "abc388_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 580.3
+        },
+        {
+          "idx": 7,
+          "id": "abc388_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 1036,
+          "tps": 838.5
+        },
+        {
+          "idx": 8,
+          "id": "abc388_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 40,
+          "tps": 1097.0
+        },
+        {
+          "idx": 9,
+          "id": "abc388_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 520.2
+        },
+        {
+          "idx": 10,
+          "id": "abc388_e",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 490,
+          "tps": 899.3
+        },
+        {
+          "idx": 11,
+          "id": "abc389_d",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 3127,
+          "tps": 712.8
+        },
+        {
+          "idx": 12,
+          "id": "abc389_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 97,
+          "tps": 805.3
+        },
+        {
+          "idx": 13,
+          "id": "abc389_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 42,
+          "tps": 1003.5
+        },
+        {
+          "idx": 14,
+          "id": "abc389_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 602.7
+        },
+        {
+          "idx": 15,
+          "id": "abc389_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 666.3
+        },
+        {
+          "idx": 16,
+          "id": "abc389_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 554.8
+        },
+        {
+          "idx": 17,
+          "id": "abc390_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 522.1
+        },
+        {
+          "idx": 18,
+          "id": "abc390_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 643.4
+        },
+        {
+          "idx": 19,
+          "id": "abc390_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 132,
+          "tps": 866.5
+        },
+        {
+          "idx": 20,
+          "id": "abc390_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 224,
+          "tps": 848.4
+        },
+        {
+          "idx": 21,
+          "id": "abc390_d",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 555.9
+        },
+        {
+          "idx": 22,
+          "id": "abc390_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 639.8
+        },
+        {
+          "idx": 23,
+          "id": "abc390_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 604,
+          "tps": 798.1
+        },
+        {
+          "idx": 24,
+          "id": "abc391_d",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 608.8
+        },
+        {
+          "idx": 25,
+          "id": "abc391_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 520.6
+        },
+        {
+          "idx": 26,
+          "id": "abc391_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 140,
+          "tps": 1104.8
+        },
+        {
+          "idx": 27,
+          "id": "abc391_e",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 4011,
+          "tps": 616.3
+        },
+        {
+          "idx": 28,
+          "id": "abc391_g",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 2581,
+          "tps": 710.5
+        },
+        {
+          "idx": 29,
+          "id": "abc391_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 209,
+          "tps": 1171.3
+        },
+        {
+          "idx": 30,
+          "id": "abc392_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 89,
+          "tps": 1220.6
+        },
+        {
+          "idx": 31,
+          "id": "abc392_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 531.9
+        },
+        {
+          "idx": 32,
+          "id": "abc392_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 209,
+          "tps": 753.9
+        },
+        {
+          "idx": 33,
+          "id": "abc392_d",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "wa_tc2",
+          "n_tests": 42,
+          "tokens": 3779,
+          "tps": 622.6
+        },
+        {
+          "idx": 34,
+          "id": "abc392_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 521.2
+        },
+        {
+          "idx": 35,
+          "id": "abc392_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 833,
+          "tps": 898.2
+        },
+        {
+          "idx": 36,
+          "id": "abc393_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 172,
+          "tps": 972.2
+        },
+        {
+          "idx": 37,
+          "id": "abc393_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 595.5
+        },
+        {
+          "idx": 38,
+          "id": "abc393_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 530.2
+        },
+        {
+          "idx": 39,
+          "id": "abc393_d",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 2125,
+          "tps": 739.2
+        },
+        {
+          "idx": 40,
+          "id": "abc393_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 219,
+          "tps": 1071.1
+        },
+        {
+          "idx": 41,
+          "id": "abc394_c",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "wa_tc1",
+          "n_tests": 43,
+          "tokens": 455,
+          "tps": 708.9
+        },
+        {
+          "idx": 42,
+          "id": "abc394_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 107,
+          "tps": 929.7
+        },
+        {
+          "idx": 43,
+          "id": "abc394_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 600.0
+        },
+        {
+          "idx": 44,
+          "id": "abc394_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 156,
+          "tps": 825.3
+        },
+        {
+          "idx": 45,
+          "id": "abc394_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 41,
+          "tokens": 8192,
+          "tps": 517.2
+        },
+        {
+          "idx": 46,
+          "id": "abc394_d",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 201,
+          "tps": 826.8
+        },
+        {
+          "idx": 47,
+          "id": "abc394_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 513.3
+        },
+        {
+          "idx": 48,
+          "id": "abc395_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 372,
+          "tps": 658.8
+        },
+        {
+          "idx": 49,
+          "id": "abc395_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 727.6
+        },
+        {
+          "idx": 50,
+          "id": "abc395_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 209,
+          "tps": 990.8
+        },
+        {
+          "idx": 51,
+          "id": "abc395_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 81,
+          "tps": 1288.7
+        },
+        {
+          "idx": 52,
+          "id": "abc395_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "wa_tc2",
+          "n_tests": 44,
+          "tokens": 3234,
+          "tps": 701.4
+        },
+        {
+          "idx": 53,
+          "id": "abc396_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "wa_tc2",
+          "n_tests": 36,
+          "tokens": 5214,
+          "tps": 623.5
+        },
+        {
+          "idx": 54,
+          "id": "abc396_c",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "rte_tc2",
+          "n_tests": 43,
+          "tokens": 1553,
+          "tps": 695.1
+        },
+        {
+          "idx": 55,
+          "id": "abc396_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 715.3
+        },
+        {
+          "idx": 56,
+          "id": "abc396_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 157,
+          "tps": 1101.0
+        },
+        {
+          "idx": 57,
+          "id": "abc396_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "wa_tc2",
+          "n_tests": 43,
+          "tokens": 1594,
+          "tps": 732.9
+        },
+        {
+          "idx": 58,
+          "id": "abc396_d",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 287,
+          "tps": 1121.4
+        },
+        {
+          "idx": 59,
+          "id": "abc396_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 45,
+          "tokens": 96,
+          "tps": 1294.6
+        },
+        {
+          "idx": 60,
+          "id": "abc397_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "wa_tc41",
+          "n_tests": 43,
+          "tokens": 2416,
+          "tps": 771.2
+        },
+        {
+          "idx": 61,
+          "id": "abc397_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 587.5
+        },
+        {
+          "idx": 62,
+          "id": "abc397_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 381,
+          "tps": 1098.9
+        },
+        {
+          "idx": 63,
+          "id": "abc397_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 521.5
+        },
+        {
+          "idx": 64,
+          "id": "abc397_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 523.2
+        },
+        {
+          "idx": 65,
+          "id": "abc397_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 201,
+          "tps": 826.8
+        },
+        {
+          "idx": 66,
+          "id": "abc397_b",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 575,
+          "tps": 736.9
+        },
+        {
+          "idx": 67,
+          "id": "abc398_f",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 1081,
+          "tps": 788.2
+        },
+        {
+          "idx": 68,
+          "id": "abc398_b",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 203,
+          "tps": 821.1
+        },
+        {
+          "idx": 69,
+          "id": "abc398_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 628.3
+        },
+        {
+          "idx": 70,
+          "id": "abc398_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 327,
+          "tps": 776.2
+        },
+        {
+          "idx": 71,
+          "id": "abc398_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 189,
+          "tps": 780.7
+        },
+        {
+          "idx": 72,
+          "id": "abc398_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 854.7
+        },
+        {
+          "idx": 73,
+          "id": "abc399_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 552.8
+        },
+        {
+          "idx": 74,
+          "id": "abc399_d",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 2,
+          "tokens": 8192,
+          "tps": 596.7
+        },
+        {
+          "idx": 75,
+          "id": "abc399_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 74,
+          "tps": 1418.7
+        },
+        {
+          "idx": 76,
+          "id": "abc399_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 438,
+          "tps": 996.2
+        },
+        {
+          "idx": 77,
+          "id": "abc399_f",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "rte_tc0",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 650.6
+        },
+        {
+          "idx": 78,
+          "id": "abc399_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 153,
+          "tps": 1000.6
+        },
+        {
+          "idx": 79,
+          "id": "abc400_c",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 1435,
+          "tps": 919.4
+        },
+        {
+          "idx": 80,
+          "id": "abc400_d",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 498.4
+        },
+        {
+          "idx": 81,
+          "id": "abc400_a",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 91,
+          "tps": 1235.8
+        },
+        {
+          "idx": 82,
+          "id": "abc400_b",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 222,
+          "tps": 1016.9
+        },
+        {
+          "idx": 83,
+          "id": "abc400_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 5,
+          "tokens": 8192,
+          "tps": 583.1
+        },
+        {
+          "idx": 84,
+          "id": "abc400_g",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 6,
+          "tokens": 8192,
+          "tps": 536.7
+        },
+        {
+          "idx": 85,
+          "id": "arc190_c",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 660.8
+        },
+        {
+          "idx": 86,
+          "id": "arc190_a",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 566.1
+        },
+        {
+          "idx": 87,
+          "id": "arc190_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 671.0
+        },
+        {
+          "idx": 88,
+          "id": "arc191_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 526.6
+        },
+        {
+          "idx": 89,
+          "id": "arc191_c",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 2,
+          "tokens": 8192,
+          "tps": 761.4
+        },
+        {
+          "idx": 90,
+          "id": "arc191_a",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 543.8
+        },
+        {
+          "idx": 91,
+          "id": "arc192_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 645.0
+        },
+        {
+          "idx": 92,
+          "id": "arc192_b",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 527.5
+        },
+        {
+          "idx": 93,
+          "id": "arc192_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 667.7
+        },
+        {
+          "idx": 94,
+          "id": "arc192_a",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 534.3
+        },
+        {
+          "idx": 95,
+          "id": "arc193_b",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 637.1
+        },
+        {
+          "idx": 96,
+          "id": "arc193_a",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 538.5
+        },
+        {
+          "idx": 97,
+          "id": "arc193_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 2,
+          "tokens": 8192,
+          "tps": 561.2
+        },
+        {
+          "idx": 98,
+          "id": "arc194_c",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 546.9
+        },
+        {
+          "idx": 99,
+          "id": "arc194_b",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 517.7
+        },
+        {
+          "idx": 100,
+          "id": "arc194_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 580.5
+        },
+        {
+          "idx": 101,
+          "id": "arc194_a",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 609.2
+        },
+        {
+          "idx": 102,
+          "id": "arc194_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 670.0
+        },
+        {
+          "idx": 103,
+          "id": "arc195_e",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 595.8
+        },
+        {
+          "idx": 104,
+          "id": "arc195_b",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "wa_tc19",
+          "n_tests": 43,
+          "tokens": 1359,
+          "tps": 719.2
+        },
+        {
+          "idx": 105,
+          "id": "arc195_c",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 5,
+          "tokens": 8192,
+          "tps": 599.7
+        },
+        {
+          "idx": 106,
+          "id": "arc195_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 2,
+          "tokens": 8192,
+          "tps": 562.7
+        },
+        {
+          "idx": 107,
+          "id": "arc195_a",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 2455,
+          "tps": 641.6
+        },
+        {
+          "idx": 108,
+          "id": "arc196_b",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 2,
+          "tokens": 8192,
+          "tps": 601.2
+        },
+        {
+          "idx": 109,
+          "id": "arc196_c",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 558.7
+        },
+        {
+          "idx": 110,
+          "id": "arc196_a",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "wa_tc4",
+          "n_tests": 43,
+          "tokens": 1103,
+          "tps": 736.6
+        },
+        {
+          "idx": 111,
+          "id": "arc196_d",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 606.2
+        },
+        {
+          "idx": 112,
+          "id": "3708",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 34,
+          "tokens": 2979,
+          "tps": 680.1
+        },
+        {
+          "idx": 113,
+          "id": "3677",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 1996,
+          "tps": 813.6
+        },
+        {
+          "idx": 114,
+          "id": "3720",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 540.6
+        },
+        {
+          "idx": 115,
+          "id": "3674",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 569.0
+        },
+        {
+          "idx": 116,
+          "id": "3731",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 347,
+          "tps": 1007.7
+        },
+        {
+          "idx": 117,
+          "id": "3714",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 2384,
+          "tps": 855.5
+        },
+        {
+          "idx": 118,
+          "id": "3737",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 2892,
+          "tps": 826.5
+        },
+        {
+          "idx": 119,
+          "id": "3725",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 528.1
+        },
+        {
+          "idx": 120,
+          "id": "3704",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 34,
+          "tokens": 341,
+          "tps": 891.2
+        },
+        {
+          "idx": 121,
+          "id": "3721",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 342,
+          "tps": 839.5
+        },
+        {
+          "idx": 122,
+          "id": "3751",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 4547,
+          "tps": 634.5
+        },
+        {
+          "idx": 123,
+          "id": "3753",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 229,
+          "tps": 1016.2
+        },
+        {
+          "idx": 124,
+          "id": "3754",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 615.4
+        },
+        {
+          "idx": 125,
+          "id": "3697",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 532.7
+        },
+        {
+          "idx": 126,
+          "id": "3748",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 1715,
+          "tps": 788.3
+        },
+        {
+          "idx": 127,
+          "id": "3760",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 1680,
+          "tps": 688.7
+        },
+        {
+          "idx": 128,
+          "id": "3696",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 649.6
+        },
+        {
+          "idx": 129,
+          "id": "3762",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 584.3
+        },
+        {
+          "idx": 130,
+          "id": "3709",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 499,
+          "tps": 776.0
+        },
+        {
+          "idx": 131,
+          "id": "3779",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 575.3
+        },
+        {
+          "idx": 132,
+          "id": "3771",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 558.2
+        },
+        {
+          "idx": 133,
+          "id": "3733",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 609.3
+        },
+        {
+          "idx": 134,
+          "id": "3768",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 114,
+          "tps": 1020.2
+        },
+        {
+          "idx": 135,
+          "id": "3764",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 837,
+          "tps": 746.9
+        },
+        {
+          "idx": 136,
+          "id": "3781",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 564.7
+        },
+        {
+          "idx": 137,
+          "id": "3705",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 34,
+          "tokens": 395,
+          "tps": 689.6
+        },
+        {
+          "idx": 138,
+          "id": "3786",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 538.0
+        },
+        {
+          "idx": 139,
+          "id": "3722",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 2969,
+          "tps": 799.6
+        },
+        {
+          "idx": 140,
+          "id": "3770",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 549.8
+        },
+        {
+          "idx": 141,
+          "id": "3759",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 1703,
+          "tps": 794.2
+        },
+        {
+          "idx": 142,
+          "id": "3791",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 1682,
+          "tps": 799.6
+        },
+        {
+          "idx": 143,
+          "id": "3789",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 568.2
+        },
+        {
+          "idx": 144,
+          "id": "3788",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 34,
+          "tokens": 4886,
+          "tps": 562.1
+        },
+        {
+          "idx": 145,
+          "id": "3750",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "fail_func_rc2",
+          "n_tests": 42,
+          "tokens": 279,
+          "tps": 920.0
+        },
+        {
+          "idx": 146,
+          "id": "3795",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 521.1
+        },
+        {
+          "idx": 147,
+          "id": "3801",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 613.2
+        },
+        {
+          "idx": 148,
+          "id": "3817",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 57,
+          "tps": 1068.0
+        },
+        {
+          "idx": 149,
+          "id": "3809",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 474,
+          "tps": 916.9
+        },
+        {
+          "idx": 150,
+          "id": "3794",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 652.2
+        },
+        {
+          "idx": 151,
+          "id": "3744",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 5752,
+          "tps": 637.6
+        },
+        {
+          "idx": 152,
+          "id": "3832",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 330,
+          "tps": 998.4
+        },
+        {
+          "idx": 153,
+          "id": "3793",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 1659,
+          "tps": 687.4
+        },
+        {
+          "idx": 154,
+          "id": "3717",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 5078,
+          "tps": 705.4
+        },
+        {
+          "idx": 155,
+          "id": "3773",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 845,
+          "tps": 977.7
+        },
+        {
+          "idx": 156,
+          "id": "3777",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 537.9
+        },
+        {
+          "idx": 157,
+          "id": "3747",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 89,
+          "tps": 1141.1
+        },
+        {
+          "idx": 158,
+          "id": "3687",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 645.6
+        },
+        {
+          "idx": 159,
+          "id": "3739",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 42,
+          "tokens": 1757,
+          "tps": 852.3
+        },
+        {
+          "idx": 160,
+          "id": "3736",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 34,
+          "tokens": 285,
+          "tps": 988.7
+        },
+        {
+          "idx": 161,
+          "id": "3743",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 2071,
+          "tps": 779.1
+        },
+        {
+          "idx": 162,
+          "id": "3701",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 43,
+          "tokens": 8192,
+          "tps": 515.9
+        },
+        {
+          "idx": 163,
+          "id": "3723",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 320,
+          "tps": 983.4
+        },
+        {
+          "idx": 164,
+          "id": "3763",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "fail_func_rc2",
+          "n_tests": 42,
+          "tokens": 1231,
+          "tps": 742.7
+        },
+        {
+          "idx": 165,
+          "id": "3692",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 44,
+          "tokens": 3440,
+          "tps": 700.1
+        },
+        {
+          "idx": 166,
+          "id": "3778",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 90,
+          "tps": 1004.1
+        },
+        {
+          "idx": 167,
+          "id": "3785",
+          "difficulty": "medium",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 515,
+          "tps": 911.6
+        },
+        {
+          "idx": 168,
+          "id": "3776",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 566.0
+        },
+        {
+          "idx": 169,
+          "id": "3783",
+          "difficulty": "hard",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 43,
+          "tokens": 5010,
+          "tps": 737.2
+        },
+        {
+          "idx": 170,
+          "id": "3799",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 35,
+          "tokens": 509,
+          "tps": 822.9
+        },
+        {
+          "idx": 171,
+          "id": "3784",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 42,
+          "tokens": 8192,
+          "tps": 551.4
+        },
+        {
+          "idx": 172,
+          "id": "3811",
+          "difficulty": "easy",
+          "ok": true,
+          "reason": "pass",
+          "n_tests": 33,
+          "tokens": 136,
+          "tps": 1001.4
+        },
+        {
+          "idx": 173,
+          "id": "3805",
+          "difficulty": "medium",
+          "ok": false,
+          "reason": "empty_code",
+          "n_tests": 44,
+          "tokens": 8192,
+          "tps": 600.6
+        },
+        {
+          "idx": 174,
+          "id": "3765",
+          "difficulty": "hard",
+          "ok": false,
+          "reason": "fail_func_rc2",
+          "n_tests": 42,
+          "tokens": 588,
+          "tps": 924.3
+        }
+      ]
+    },
+    "bfcl_v3": {
+      "benchmark": "BFCL-v3",
+      "passed": 1059,
+      "total": 1240,
+      "accuracy_pct": 85.4,
+      "categories": {
+        "simple": {
+          "passed": 367,
+          "total": 400,
+          "accuracy_pct": 91.75
+        },
+        "multiple": {
+          "passed": 181,
+          "total": 200,
+          "accuracy_pct": 90.5
+        },
+        "parallel": {
+          "passed": 171,
+          "total": 200,
+          "accuracy_pct": 85.5
+        },
+        "parallel_multiple": {
+          "passed": 163,
+          "total": 200,
+          "accuracy_pct": 81.5
+        },
+        "irrelevance": {
+          "passed": 177,
+          "total": 240,
+          "accuracy_pct": 73.75
+        }
+      },
+      "avg_tps": 569.3,
+      "total_completion_tokens": 187063,
+      "wall_sec": 401.4
+    }
+  }
+}

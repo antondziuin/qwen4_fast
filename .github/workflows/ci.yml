@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Syntax-check shell installers (install.sh & deploy.sh)
+        run: |
+          set -euo pipefail
+          bash -n install.sh deploy.sh
+          grep -qE '^main "\$@"$' install.sh
+
+      - name: Syntax-check PowerShell installer (deploy.ps1)
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "deploy.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            foreach ($e in $errors) {
+              Write-Error "deploy.ps1 parse error at line $($e.Extent.StartLineNumber): $($e.Message)"
+            }
+            exit 1
+          }
+          Write-Host "deploy.ps1 PowerShell AST syntax check passed."
+
+      - name: Compile-check Python tools
+        run: |
+          python3 -m py_compile tools/*.py
+
+      - name: Unit-test tools/download_weights.py & tools/serve.py helpers
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          repo_root = Path.cwd()
+          sys.path.insert(0, str(repo_root / "tools"))
+
+          import download_weights as dw
+          import serve
+
+          # --- download_weights.py helpers ---
+          assert dw._fmt_bytes(512) == "512 B"
+          assert dw._fmt_bytes(2048) == "2 KiB"
+          assert dw._fmt_bytes(5 * dw.MIB) == "5.0 MiB"
+          assert dw._fmt_bytes(2 * dw.GIB) == "2.00 GiB"
+          assert dw._fmt_eta(0) == "--:--"
+          assert dw._fmt_eta(65) == "01m 05s"
+          assert dw._fmt_eta(3665) == "1h 01m 05s"
+          assert "nvfp4/qwen4_gpu.q4b" in dw._track_core_markers("nvfp4")
+          assert "ud_iq4_xs/qwen4_ud_iq4xs.q4iq" in dw._track_core_markers("ud_iq4_xs")
+          assert "iq3_xxs/qwen4_iq.q4iq" in dw._track_core_markers("iq3_xxs")
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              md = root / "models"
+              (md / "iq3_xxs").mkdir(parents=True)
+              sample = md / "iq3_xxs" / "qwen4_iq.q4iq"
+              sample.write_bytes(b"0" * 2048)
+              manifest = md / "iq3_xxs" / ".complete.json"
+              manifest.write_text(
+                  json.dumps({"files": {"iq3_xxs/qwen4_iq.q4iq": 2048}}),
+                  encoding="utf-8",
+              )
+              ok, total = dw.verify_manifest(md, "iq3_xxs")
+              assert ok is True and total == 2048
+
+              # Corrupted size must fail manifest verification
+              manifest.write_text(
+                  json.dumps({"files": {"iq3_xxs/qwen4_iq.q4iq": 4096}}),
+                  encoding="utf-8",
+              )
+              ok_bad, _ = dw.verify_manifest(md, "iq3_xxs")
+              assert ok_bad is False
+
+              # resolve_models_dir + CLI --resolve-only
+              resolved, cached = dw.resolve_models_dir(str(md), "iq3_xxs", repo_root)
+              assert resolved == md.resolve() and cached is False
+              env = dict(os.environ, HOME=str(root))
+              out = subprocess.check_output(
+                  [sys.executable, "tools/download_weights.py", "--track", "iq3_xxs", "--models-dir", str(md), "--resolve-only"],
+                  text=True,
+                  env=env,
+              )
+              payload = json.loads(out)
+              assert Path(payload["models_dir"]) == md.resolve()
+              assert payload["cached"] is False
+
+          # --- serve.py helpers ---
+          msgs = [
+              {
+                  "role": "assistant",
+                  "content": None,
+                  "tool_calls": [
+                      {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+                  ],
+              }
+          ]
+          norm = serve.normalize_messages_for_qwen4(msgs)
+          assert norm[0]["content"] == ""
+          assert norm[0]["tool_calls"][0]["function"]["arguments"] == {"path": "a.py"}
+
+          assert serve.coerce_param_value("true", {"type": "boolean"}) is True
+          assert serve.coerce_param_value("42", {"type": "integer"}) == 42
+          assert serve.coerce_param_value("3.5", {"type": "number"}) == 3.5
+          assert serve.coerce_param_value("42", {"type": "string"}) == "42"
+          assert serve.coerce_param_value("[1, 2]", {"type": "array"}) == [1, 2]
+
+          tools = [
+              {
+                  "type": "function",
+                  "function": {
+                      "name": "search",
+                      "parameters": {
+                          "type": "object",
+                          "properties": {
+                              "query": {"type": "string"},
+                              "limit": {"type": "integer"},
+                          },
+                      },
+                  },
+              }
+          ]
+          xml_call = "<function=search><parameter=query>qwen4</parameter><parameter=limit>5</parameter></function>"
+          parsed = serve.parse_qwen4_tool_call(xml_call, tools)
+          assert parsed is not None
+          assert parsed["function"]["name"] == "search"
+          assert json.loads(parsed["function"]["arguments"]) == {"query": "qwen4", "limit": 5}
+
+          json_call = '{"name": "ping", "arguments": {"ok": true}}'
+          parsed_json = serve.parse_qwen4_tool_call(json_call)
+          assert parsed_json is not None and parsed_json["function"]["name"] == "ping"
+          assert serve.parse_qwen4_tool_call("   ") is None
+
+          print("All download_weights.py & serve.py helper unit tests passed.")
+          PY
+
+  build-macos-metal:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Apple Silicon Metal 3.1 engine (qwen4_fast_metal)
+        run: |
+          make -f Makefile.metal
+          test -x ./qwen4_fast_metal
+          file ./qwen4_fast_metal
+          file ./qwen4_fast_metal | grep -q "arm64"
+          ls -lh ./qwen4_fast_metal

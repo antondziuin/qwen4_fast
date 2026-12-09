@@ -1,0 +1,20 @@
+[Metal] Device: Apple M2 Pro | hw.memsize=16.00 GiB | recommendedMaxWorkingSetSize=11.84 GiB | maxBufferLength=8.88 GiB
+[Metal] Compiled Metal 3.1 shader library in 0.02s
+[Metal] Loaded dense weights (1.78 GiB) in 0.51s | PLE=NVMe pread+LRU | embed=NVMe pread+16MiB cache
+[Metal] Loaded DFlash2 drafter (159.0 MiB wired + NVMe+8MiB cache codebooks)
+[Metal] SysVM: wired=2.54 GiB | comp=1.62 GiB | active=3.95 GiB | avail=7.99 GiB -> target_budget=9.76 GiB
+[Metal] Experts wired: 5030/10240 (49.1% = 5.51 GiB, profile=Q4EP) + cold_lru=1536 slots (1.93 GiB) in 4.88s
+[Metal] Ready! max_seq=16384 (INT8 KV) | Total wired Metal=9.76 / 11.84 GiB recWS (16.00 GiB RAM)
+=== PROMPT_IDX 0 (2048 tokens) ===
+[NOSPEC]  16 tokens | 19.3 tok/s | prefill=91.1 tok/s (ttft=22.476s) | first 16 ids: 5388 13 17722 21966 61369 28476 4779 32288 321 12204 19987 13 561 3841 13477 37550
+ALL_NOSPEC_IDS:5388,13,17722,21966,61369,28476,4779,32288,321,12204,19987,13,561,3841,13477,37550
+[DFLASH2] 16 tokens | 62.1 tok/s | avg_accept=8.000 | prefill=214.4 tok/s (ttft=9.550s) | first 16 ids: 5388 13 17722 21966 61369 28476 4779 32288 321 12204 19987 13 561 3841 13477 37550
+ALL_DFLASH2_IDS:5388,13,17722,21966,61369,28476,4779,32288,321,12204,19987,13,561,3841,13477,37550
+[PARITY]  16/16 exact match (0-DIFF PASS)
+=== PROMPT_IDX 1 (8192 tokens) ===
+[NOSPEC]  16 tokens | 19.4 tok/s | prefill=184.5 tok/s (ttft=44.399s) | first 16 ids: 61369 28476 4779 32288 321 12204 19987 13 561 3841 13477 37550 33075 888 279 15217
+ALL_NOSPEC_IDS:61369,28476,4779,32288,321,12204,19987,13,561,3841,13477,37550,33075,888,279,15217
+[DFLASH2] 16 tokens | 55.7 tok/s | avg_accept=8.000 | prefill=214.4 tok/s (ttft=38.214s) | first 16 ids: 61369 28476 4779 32288 321 12204 19987 13 561 3841 13477 37550 33075 888 279 15217
+ALL_DFLASH2_IDS:61369,28476,4779,32288,321,12204,19987,13,561,3841,13477,37550,33075,888,279,15217
+[PARITY]  16/16 exact match (0-DIFF PASS)
+[NVMe] SSD read total=9568.7 MiB (86.0 MB/s) | PLE=0.1 MiB (hit=99.7%) | embed=0.1 MiB | df_cb=0.1 MiB | cold_exp=9568.4 MiB (static=451121, lru=244540, ssd=8280, ram_hit=98.82%) | phys_footprint=9.84 GiB

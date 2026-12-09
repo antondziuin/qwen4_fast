@@ -3400,11 +3400,21 @@ kernel void k_df_lmhead_topk16_sgmma(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int step_rows = DF_TOPK_BLOCKS * 64;
-    for (int row_blk = int(tgid) * 64; row_blk < p.vocab_limit; row_blk += step_rows) {
-        int r0 = row_blk + int(sgid) * 16 + fm;
+    const bool do_tail = (tgid == 0 && p.vocab_limit < 248096);
+    int row_blk = int(tgid) * 64;
+    bool in_tail = false;
+    while (row_blk < p.vocab_limit || (do_tail && !in_tail)) {
+        int cur_blk = row_blk;
+        int cur_lim = p.vocab_limit;
+        if (row_blk >= p.vocab_limit) {
+            cur_blk = 248032;
+            cur_lim = 248096;
+            in_tail = true;
+        }
+        int r0 = cur_blk + int(sgid) * 16 + fm;
         int r1 = r0 + 8;
-        device const uchar* rp0 = (r0 < p.vocab_limit) ? (W + (size_t)r0 * p.row_bytes) : W;
-        device const uchar* rp1 = (r1 < p.vocab_limit) ? (W + (size_t)r1 * p.row_bytes) : W;
+        device const uchar* rp0 = (r0 < cur_lim) ? (W + (size_t)r0 * p.row_bytes) : W;
+        device const uchar* rp1 = (r1 < cur_lim) ? (W + (size_t)r1 * p.row_bytes) : W;
 
         simdgroup_float8x8 mC0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_float8x8 mC1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -3441,8 +3451,8 @@ kernel void k_df_lmhead_topk16_sgmma(
                 float mv = s_min[sgid][s];
                 int   mp = s_mpos[sgid][s];
                 for (int r = 0; r < 8; ++r) {
-                    int gr = row_blk + int(sgid) * 16 + tile * 8 + r;
-                    if (gr < p.vocab_limit) {
+                    int gr = cur_blk + int(sgid) * 16 + tile * 8 + r;
+                    if (gr < cur_lim) {
                         float val = sOut[sgid][r][s];
                         if (val > mv) {
                             s_v[sgid][s][mp] = val;
@@ -3458,6 +3468,7 @@ kernel void k_df_lmhead_topk16_sgmma(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        row_blk += step_rows;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 7) {
@@ -3478,13 +3489,229 @@ kernel void k_df_lmhead_topk16_sgmma(
     }
 }
 
+// Universal Prefill & Burst-Verify Dense Projection (2x2 tiles/SG: 64 rows/TG x 16 tokens/TG, 9.2 KB tgMem!)
+// Reuses BOTH W (2x) and sX (2x) with ONLY 1 barrier per 256-elem superblock! 100% bit-exact 0-DIFF with B=1!
+template<uint GTYPE, bool OUT_F32>
+kernel void k_ggml_sgmma_pf32(
+    device const uchar* W       [[buffer(0)]],
+    device const bfloat* X      [[buffer(1)]],
+    device uchar* Y             [[buffer(2)]],
+    constant MmvParams& p       [[buffer(3)]],
+    uint3 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgid                   [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    int b0 = int(tgid.y) * 16;
+    int active_B = min(16, p.B - b0);
+    if (active_B <= 0) return;
+    const bool has_t1 = (active_B > 8);
+    int pad_B = has_t1 ? 16 : 8;
+
+    const int fm    = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u)); // 0..7
+    const int fn    = int(((lane >> 1) & 4u) | ((lane & 1u) << 1)); // 0, 2, 4, 6
+    const int c_grp = fn >> 1;                                      // 0..3
+    const int row_base = int(tgid.x) * 64 + int(sgid) * 16;
+    const int r0 = row_base + fm;
+    const int r1 = r0 + 8;
+    device const uchar* rp0 = (r0 < p.N) ? (W + (size_t)r0 * p.row_bytes) : W;
+    device const uchar* rp1 = (r1 < p.N) ? (W + (size_t)r1 * p.row_bytes) : W;
+
+    threadgroup half sX[256][18]; // 9.21 KB -> 100% occupancy, 1 barrier per 256-K!
+
+    if (active_B < pad_B) {
+        int rem = pad_B - active_B;
+        int n_z = 256 * rem;
+        for (int idx = int(tid); idx < n_z; idx += 128) {
+            sX[idx / rem][active_B + (idx % rem)] = 0.0h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_float8x8 mC00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    int n_sb = p.K >> 8;
+    const int n_act_packs = 64 * active_B;
+    for (int kbx = 0; kbx < n_sb; ++kbx) {
+        int k_base = kbx * 256;
+        for (int idx = int(tid); idx < n_act_packs; idx += 128) {
+            int t  = idx >> 6;
+            int k4 = (idx & 63) * 4;
+            half4 hv = half4(float4(*(device const bfloat4*)(X + (size_t)(b0 + t) * p.K + k_base + k4)));
+            sX[k4 + 0][t] = hv.x; sX[k4 + 1][t] = hv.y; sX[k4 + 2][t] = hv.z; sX[k4 + 3][t] = hv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            half4 w0a, w0b, w1a, w1b;
+            dequant_sub8_h4<GTYPE>(rp0, kbx, sub8, c_grp, w0a, w0b);
+            dequant_sub8_h4<GTYPE>(rp1, kbx, sub8, c_grp, w1a, w1b);
+            int k0, k1, k2, k3;
+            if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_IQ4_NL ||
+                          GTYPE == GGML_TYPE_IQ4_XS || GTYPE == GGML_TYPE_Q6_K) {
+                int b = sub8 * 32 + (fm >> 1) * 4 + (fm & 1);
+                k0 = b; k1 = b + 2; k2 = b + 16; k3 = b + 18;
+            } else {
+                int b = sub8 * 32 + (fm >> 1) * 8 + (fm & 1);
+                k0 = b; k1 = b + 2; k2 = b + 4; k3 = b + 6;
+            }
+            #define PF22_STEP(H2A, H2B, KK) \
+                { \
+                    simdgroup_half8x8 mW0, mW1, mX; \
+                    mW0.thread_elements()[0] = (H2A).x; mW0.thread_elements()[1] = (H2A).y; \
+                    mW1.thread_elements()[0] = (H2B).x; mW1.thread_elements()[1] = (H2B).y; \
+                    { \
+                        half2 xv = *(threadgroup const half2*)(&sX[(KK)][fn]); \
+                        mX.thread_elements()[0] = xv.x; mX.thread_elements()[1] = xv.y; \
+                        simdgroup_multiply_accumulate(mC00, mW0, mX, mC00); \
+                        simdgroup_multiply_accumulate(mC10, mW1, mX, mC10); \
+                    } \
+                    if (has_t1) { \
+                        half2 xv = *(threadgroup const half2*)(&sX[(KK)][8 + fn]); \
+                        mX.thread_elements()[0] = xv.x; mX.thread_elements()[1] = xv.y; \
+                        simdgroup_multiply_accumulate(mC01, mW0, mX, mC01); \
+                        simdgroup_multiply_accumulate(mC11, mW1, mX, mC11); \
+                    } \
+                }
+            PF22_STEP(w0a.xy, w1a.xy, k0)
+            PF22_STEP(w0a.zw, w1a.zw, k1)
+            PF22_STEP(w0b.xy, w1b.xy, k2)
+            PF22_STEP(w0b.zw, w1b.zw, k3)
+            #undef PF22_STEP
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (r0 < p.N) {
+        if (fn      < active_B) write_mmv_elem<OUT_F32>(Y, b0 + fn,      p.N, r0, mC00.thread_elements()[0]);
+        if (fn + 1  < active_B) write_mmv_elem<OUT_F32>(Y, b0 + fn + 1,  p.N, r0, mC00.thread_elements()[1]);
+        if (8  + fn < active_B) write_mmv_elem<OUT_F32>(Y, b0 + 8  + fn, p.N, r0, mC01.thread_elements()[0]);
+        if (9  + fn < active_B) write_mmv_elem<OUT_F32>(Y, b0 + 9  + fn, p.N, r0, mC01.thread_elements()[1]);
+    }
+    if (r1 < p.N) {
+        if (fn      < active_B) write_mmv_elem<OUT_F32>(Y, b0 + fn,      p.N, r1, mC10.thread_elements()[0]);
+        if (fn + 1  < active_B) write_mmv_elem<OUT_F32>(Y, b0 + fn + 1,  p.N, r1, mC10.thread_elements()[1]);
+        if (8  + fn < active_B) write_mmv_elem<OUT_F32>(Y, b0 + 8  + fn, p.N, r1, mC11.thread_elements()[0]);
+        if (9  + fn < active_B) write_mmv_elem<OUT_F32>(Y, b0 + 9  + fn, p.N, r1, mC11.thread_elements()[1]);
+    }
+}
+
+// Register-Direct Split-K Prefill & Burst-Verify (BT=16 with coalesced per-SG sX[4][32][18] = 4.6 KB!)
+// Exact same 4-way split-K reduction order as k_ggml_sgmma_splitk -> 100% bit-exact 0-DIFF with B=1!
+template<uint GTYPE, bool OUT_F32>
+kernel void k_ggml_sgmma_splitk_pf32(
+    device const uchar* W       [[buffer(0)]],
+    device const bfloat* X      [[buffer(1)]],
+    device uchar* Y             [[buffer(2)]],
+    constant MmvParams& p       [[buffer(3)]],
+    uint3 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgid                   [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    int b0 = int(tgid.y) * 16;
+    int active_B = min(16, p.B - b0);
+    if (active_B <= 0) return;
+    const bool has_t1 = (active_B > 8);
+    int pad_B = has_t1 ? 16 : 8;
+
+    const int fm    = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+    const int fn    = int(((lane >> 1) & 4u) | ((lane & 1u) << 1));
+    const int c_grp = fn >> 1;
+    const int row_base = int(tgid.x) * 8;
+    const int my_row   = row_base + fm;
+    device const uchar* rp = (my_row < p.N) ? (W + (size_t)my_row * p.row_bytes) : W;
+
+    threadgroup half  sX[4][32][18];  // 4.61 KB (1 private 32x18 tile per SG!)
+    threadgroup float sOut[4][8][8];  // 1.02 KB
+
+    if (active_B < pad_B) {
+        int rem = pad_B - active_B;
+        int n_z = 32 * rem;
+        for (int idx = int(lane); idx < n_z; idx += 32) {
+            sX[sgid][idx / rem][active_B + (idx % rem)] = 0.0h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_float8x8 mC0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    int n_sb = p.K >> 8;
+    const int n_packs = 8 * active_B; // 8 * bfloat4 = 32 K-elems per token
+
+    for (int kbx = int(sgid); kbx < n_sb; kbx += 4) {
+        int k_base = kbx * 256;
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            int k_sub = k_base + sub8 * 32;
+            for (int idx = int(lane); idx < n_packs; idx += 32) {
+                int t  = idx >> 3;
+                int k4 = (idx & 7) * 4;
+                half4 hv = half4(float4(*(device const bfloat4*)(X + (size_t)(b0 + t) * p.K + k_sub + k4)));
+                sX[sgid][k4 + 0][t] = hv.x; sX[sgid][k4 + 1][t] = hv.y;
+                sX[sgid][k4 + 2][t] = hv.z; sX[sgid][k4 + 3][t] = hv.w;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            half4 w0, w1;
+            dequant_sub8_h4<GTYPE>(rp, kbx, sub8, c_grp, w0, w1);
+            int k0, k1, k2, k3;
+            if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_IQ4_NL ||
+                          GTYPE == GGML_TYPE_IQ4_XS || GTYPE == GGML_TYPE_Q6_K) {
+                int b = (fm >> 1) * 4 + (fm & 1);
+                k0 = b; k1 = b + 2; k2 = b + 16; k3 = b + 18;
+            } else {
+                int b = (fm >> 1) * 8 + (fm & 1);
+                k0 = b; k1 = b + 2; k2 = b + 4; k3 = b + 6;
+            }
+            #define SKPF_STEP(H2, KK) \
+                { \
+                    simdgroup_half8x8 mW, mX; \
+                    mW.thread_elements()[0] = (H2).x; \
+                    mW.thread_elements()[1] = (H2).y; \
+                    { half2 xv = *(threadgroup const half2*)(&sX[sgid][(KK)][fn]); mX.thread_elements()[0] = xv.x; mX.thread_elements()[1] = xv.y; simdgroup_multiply_accumulate(mC0, mW, mX, mC0); } \
+                    if (has_t1) { half2 xv = *(threadgroup const half2*)(&sX[sgid][(KK)][8 + fn]); mX.thread_elements()[0] = xv.x; mX.thread_elements()[1] = xv.y; simdgroup_multiply_accumulate(mC1, mW, mX, mC1); } \
+                }
+            SKPF_STEP(w0.xy, k0)
+            SKPF_STEP(w0.zw, k1)
+            SKPF_STEP(w1.xy, k2)
+            SKPF_STEP(w1.zw, k3)
+            #undef SKPF_STEP
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    int n_tiles = has_t1 ? 2 : 1;
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        if (tile == 0) { sOut[sgid][fm][fn] = mC0.thread_elements()[0]; sOut[sgid][fm][fn + 1] = mC0.thread_elements()[1]; }
+        else           { sOut[sgid][fm][fn] = mC1.thread_elements()[0]; sOut[sgid][fm][fn + 1] = mC1.thread_elements()[1]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64) {
+            int r = int(tid) >> 3, t = int(tid) & 7;
+            int gr = row_base + r;
+            int bt = tile * 8 + t;
+            if (gr < p.N && bt < active_B) {
+                float s = (sOut[0][r][t] + sOut[1][r][t]) + (sOut[2][r][t] + sOut[3][r][t]);
+                write_mmv_elem<OUT_F32>(Y, b0 + bt, p.N, gr, s);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 #define INST_SGMMA_TYPE(GT, NAME) \
-    template [[host_name("sgmma_" #NAME "_b8_bf16")]]   kernel void k_ggml_sgmma<GT, 8,  false>(device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
-    template [[host_name("sgmma_" #NAME "_b8_f32")]]    kernel void k_ggml_sgmma<GT, 8,  true> (device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
-    template [[host_name("sgmma_sk_" #NAME "_bf16")]]   kernel void k_ggml_sgmma_splitk<GT, false>(device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
-    template [[host_name("sgmma_sk_" #NAME "_f32")]]    kernel void k_ggml_sgmma_splitk<GT, true> (device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
-    template [[host_name("moe_gu_sgmma_" #NAME)]]       kernel void k_moe_gu_silu_sgmma<GT>(device const ExpLoc*, device const uchar*, device const uchar*, device const uchar*, device const uchar*, device const int*, device const int*, device const int*, device const int*, device const bfloat*, device bfloat*, constant MoeParams&, constant int&, uint2, uint, uint, uint); \
-    template [[host_name("moe_dn_sgmma_" #NAME)]]       kernel void k_moe_down_sgmma<GT>(device const ExpLoc*, device const uchar*, device const uchar*, device const uchar*, device const uchar*, device const int*, device const int*, device const int*, device const int*, device const int*, device const float*, device const bfloat*, device float*, constant MoeParams&, constant int&, uint2, uint, uint, uint);
+    template [[host_name("sgmma_" #NAME "_b8_bf16")]]       kernel void k_ggml_sgmma<GT, 8,  false>(device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_" #NAME "_b8_f32")]]        kernel void k_ggml_sgmma<GT, 8,  true> (device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_pf32_" #NAME "_bf16")]]     kernel void k_ggml_sgmma_pf32<GT, false>(device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_pf32_" #NAME "_f32")]]      kernel void k_ggml_sgmma_pf32<GT, true> (device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_sk_" #NAME "_bf16")]]       kernel void k_ggml_sgmma_splitk<GT, false>(device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_sk_" #NAME "_f32")]]        kernel void k_ggml_sgmma_splitk<GT, true> (device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_sk_pf32_" #NAME "_bf16")]]  kernel void k_ggml_sgmma_splitk_pf32<GT, false>(device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("sgmma_sk_pf32_" #NAME "_f32")]]   kernel void k_ggml_sgmma_splitk_pf32<GT, true> (device const uchar*, device const bfloat*, device uchar*, constant MmvParams&, uint3, uint, uint, uint); \
+    template [[host_name("moe_gu_sgmma_" #NAME)]]           kernel void k_moe_gu_silu_sgmma<GT>(device const ExpLoc*, device const uchar*, device const uchar*, device const uchar*, device const uchar*, device const int*, device const int*, device const int*, device const int*, device const bfloat*, device bfloat*, constant MoeParams&, constant int&, uint2, uint, uint, uint); \
+    template [[host_name("moe_dn_sgmma_" #NAME)]]           kernel void k_moe_down_sgmma<GT>(device const ExpLoc*, device const uchar*, device const uchar*, device const uchar*, device const uchar*, device const int*, device const int*, device const int*, device const int*, device const int*, device const float*, device const bfloat*, device float*, constant MoeParams&, constant int&, uint2, uint, uint, uint);
 
 INST_SGMMA_TYPE(GGML_TYPE_Q8_0,    q8_0)
 INST_SGMMA_TYPE(GGML_TYPE_Q4_0,    q4_0)

@@ -99,24 +99,15 @@ def speed_equivalent(avg_tps: float) -> str:
 
 
 def bench_equivalent(track: str, quant: str, he_pass1: str | None) -> str:
-    # Version-specific Claude coding parity:
-    # Claude 3.5 Sonnet (Oct 2024) = 92.0% HumanEval | Claude 3.5 Haiku = 88.1% HumanEval
-    # (Below 2026 Claude Haiku 5.5 [AA v5: 36] & Sonnet 5.5 [55]; Qwen4-35B-A3B AA v5 = 25)
-    pct_val = None
+    # Artificial Analysis Intelligence Index v5 + GPQA Diamond:
+    # Qwen4-35B-A3B = 25 AA v5 / 86.9% GPQA -> above Haiku 4.5 (7-11 AA v5 / 65-73% GPQA),
+    # below Haiku 5.5 (36-37 AA v5) & Sonnet 5.5 (54-55 AA v5).
     pct_str = None
     if he_pass1 and "(" in he_pass1:
         pct_str = he_pass1.split("(")[1].rstrip(")")
-        try:
-            pct_val = float(pct_str.rstrip("%"))
-        except ValueError:
-            pct_val = None
-    if track == "nvfp4":
-        return f"~Claude 3.5 Sonnet ({pct_str or '91%'} HE)"
-    if pct_val is not None and pct_val >= 90.0:
-        return f"~Claude 3.5 Sonnet ({pct_str} HE)"
     if pct_str:
-        return f">Claude 3.5 Haiku ({pct_str} HE)"
-    return ">Claude 3.5 Haiku (IQ3)"
+        return f">Haiku 4.5 ({pct_str} HE)"
+    return ">Haiku 4.5 (IQ3)"
 
 
 def parse_iq_dir(tag: str, meta: dict):
@@ -281,7 +272,7 @@ def parse_nvfp4_dir(tag: str, mode: str, meta: dict):
     lc_pf = (lc["pp2048"] or lc["pp8192"]) if lc else None
     sp_pf = (prefill / lc_pf) if (lc_pf and prefill) else None
 
-    quant_label = "MXFP6 (--fp6)" if mode == "fp6" else "NVFP4 (--fp4)"
+    quant_label = "NVFP4+MXFP6 (--fp6)" if mode == "fp6" else "NVFP4 (--fp4)"
     flag = "--fp6" if mode == "fp6" else "--fp4"
 
     return {
@@ -391,7 +382,7 @@ def main():
             "hePass1": None,
             "exactParity": "4/4 0-Diff",
             "speedSimilarTo": speed_equivalent(137.0),
-            "benchSimilarTo": ">Claude 3.5 Haiku (IQ3)",
+            "benchSimilarTo": ">Haiku 4.5 (IQ3)",
             "speedupAvg": None,
             "speedupPeak": None,
             "speedupPrefill": None,

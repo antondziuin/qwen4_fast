@@ -13,7 +13,34 @@ import re
 import subprocess
 import sys
 import time
-from transformers import AutoTokenizer
+from pathlib import Path
+
+try:
+    from transformers import AutoTokenizer
+except ImportError:
+    AutoTokenizer = None
+
+
+def _load_tok(tok_dir: str):
+    if AutoTokenizer is not None:
+        return AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=True)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from serve import LightweightQwen4Tokenizer
+    return LightweightQwen4Tokenizer(Path(tok_dir))
+
+
+def _run_stream(cmd):
+    """Stream engine stdout/stderr live while capturing full text for parity parsing."""
+    lines = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    assert proc.stdout is not None
+    for ln in proc.stdout:
+        lines.append(ln)
+        if not ln.startswith("ALL_"):
+            sys.stdout.write(ln)
+            sys.stdout.flush()
+    rc = proc.wait()
+    return rc, "".join(lines)
 
 
 PROMPTS_BOARD = [
@@ -106,9 +133,9 @@ def main():
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
-    tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+    tok = _load_tok(args.tokenizer)
     eos_ids = []
-    if tok.eos_token_id is not None:
+    if getattr(tok, "eos_token_id", None) is not None:
         eos_ids.append(tok.eos_token_id)
     for sp in ["<|im_end|>", "<|endoftext|>"]:
         tid = tok.convert_tokens_to_ids(sp)
@@ -159,14 +186,10 @@ def main():
         with open(ids_path, "w") as f:
             f.write(",".join(str(x) for x in ids) + "\n")
         cmd = base_cmd + ["--ids-file", ids_path]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        for ln in p.stdout.splitlines():
-            if not ln.startswith("ALL_"):
-                print(ln, flush=True)
-        if p.returncode != 0:
-            print("STDERR:", p.stderr, flush=True)
-            sys.exit(p.returncode)
-        by_idx = parse_engine_output(p.stdout)
+        rc, out_txt = _run_stream(cmd)
+        if rc != 0:
+            sys.exit(rc)
+        by_idx = parse_engine_output(out_txt)
         rec = by_idx.get(0, {})
         out_ids = rec.get("spec_ids") or rec.get("nospec_ids") or []
         decoded = tok.decode(out_ids)
@@ -178,15 +201,11 @@ def main():
     encoded = [(name, txt, build_prompt_ids(tok, txt, False)) for name, txt in PROMPTS_BOARD]
     ids_list = ";".join(",".join(str(x) for x in ids) for _, _, ids in encoded)
     cmd = base_cmd + ["--ids-list", ids_list]
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    for ln in p.stdout.splitlines():
-        if not ln.startswith("ALL_"):
-            print(ln, flush=True)
-    if p.returncode != 0:
-        print("STDERR:", p.stderr, flush=True)
-        sys.exit(p.returncode)
+    rc, out_txt = _run_stream(cmd)
+    if rc != 0:
+        sys.exit(rc)
 
-    by_idx = parse_engine_output(p.stdout)
+    by_idx = parse_engine_output(out_txt)
     results = []
     for idx, (name, txt, ids) in enumerate(encoded):
         rec = by_idx.get(idx, {})

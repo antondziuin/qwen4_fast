@@ -1417,6 +1417,62 @@ __global__ void k_tc_lmhead_argmax_stage1_bf16(
 }
 
 // ============================================================================
+// 7b. Tensor Core Exact BF16 LM-Head Full Logits (B <= 8) -> FP32 [B, 248320]
+//     Reads lm_head ONCE for all B=1..8 tokens simultaneously (~0.57 ms on 5090)!
+//     Used when --temp > 0 or --allow-sampling for exact Qwen4 top-k/top-p sampling!
+// ============================================================================
+__global__ void k_tc_lmhead_logits_bf16(
+    const __nv_bfloat16* __restrict__ X, // [B, 2048]
+    const __nv_bfloat16* __restrict__ W, // [248320, 2048]
+    float* __restrict__ out_logits,      // [B, 248320]
+    int B
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int grp     = lane >> 2; // 0..7
+    const int t4      = lane & 3;  // 0..3
+    const int total_warps = gridDim.x * 4;
+    const int global_warp = blockIdx.x * 4 + warp_id;
+
+    __shared__ __nv_bfloat16 s_x[8][HIDDEN_SIZE];
+    {
+        const int total_u4 = (B * HIDDEN_SIZE) >> 3;
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(X);
+        uint4* dst_u4 = reinterpret_cast<uint4*>(&s_x[0][0]);
+        for (int i = threadIdx.x; i < total_u4; i += 128) dst_u4[i] = src_u4[i];
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* x_row = (grp < B) ? &s_x[grp][0] : &s_x[0][0];
+    const int b0 = t4 * 2;
+    const int b1 = t4 * 2 + 1;
+
+    for (int row0 = global_warp * 16; row0 < VOCAB_SIZE; row0 += total_warps * 16) {
+        int r_lo = row0 + grp;
+        int r_hi = row0 + grp + 8;
+        const __nv_bfloat16* w_lo = W + (size_t)min(r_lo, VOCAB_SIZE - 1) * HIDDEN_SIZE;
+        const __nv_bfloat16* w_hi = W + (size_t)min(r_hi, VOCAB_SIZE - 1) * HIDDEN_SIZE;
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (int k = 0; k < HIDDEN_SIZE; k += 32) {
+            uint4 w0 = reinterpret_cast<const uint4*>(w_lo + k)[t4];
+            uint4 w1 = reinterpret_cast<const uint4*>(w_hi + k)[t4];
+            uint4 xv = (grp < B) ? reinterpret_cast<const uint4*>(x_row + k)[t4] : make_uint4(0, 0, 0, 0);
+            mma_m16n8k16_bf16(d0, d1, d2, d3, w0.x, w1.x, w0.y, w1.y, xv.x, xv.y);
+            mma_m16n8k16_bf16(d0, d1, d2, d3, w0.z, w1.z, w0.w, w1.w, xv.z, xv.w);
+        }
+        if (r_lo < VOCAB_SIZE) {
+            if (b0 < B) out_logits[(size_t)b0 * VOCAB_SIZE + r_lo] = d0;
+            if (b1 < B) out_logits[(size_t)b1 * VOCAB_SIZE + r_lo] = d1;
+        }
+        if (r_hi < VOCAB_SIZE) {
+            if (b0 < B) out_logits[(size_t)b0 * VOCAB_SIZE + r_hi] = d2;
+            if (b1 < B) out_logits[(size_t)b1 * VOCAB_SIZE + r_hi] = d3;
+        }
+    }
+}
+
+// ============================================================================
 // 8. Tensor Core DFlash2 FP8 LM-Head Top-16 Stage 1 (7 proposal slots!)
 //    Uses mma.sync.m16n8k16 on W_fp8[248320, 2048] -> 16 vocab rows x ALL 7 slots per MMA op!
 //    Cuts DFlash2 lmhead_topk16 from 1.355 ms -> ~0.75 ms on PRO 4500 (~0.32 ms on 5090)!

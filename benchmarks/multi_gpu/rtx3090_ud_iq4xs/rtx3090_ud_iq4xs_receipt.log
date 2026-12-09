@@ -1,0 +1,154 @@
+Duration: 8m55s
+Command exited with code 1.
+
+Command output:
+Picked RTX 3090 offer 64703568: $0.242/hr, down=7476Mbps, Utah, US
+Created RTX 3090 instance 64829690
+SSH ready on 136.59.129.136:33460
+Welcome to vast.ai. If authentication fails, try again after a few seconds, and double check your ssh key.
+Have fun!
+Welcome to vast.ai. If authentication fails, try again after a few seconds, and double check your ssh key.
+Have fun!
+perl: warning: Setting locale failed.
+perl: warning: Please check that your locale settings:
+	LANGUAGE = (unset),
+	LC_ALL = (unset),
+	LC_CTYPE = "en_US.UTF-8",
+	LANG = "en_US.UTF-8"
+    are supported and installed on your system.
+perl: warning: Falling back to the standard locale ("C").
+debconf: delaying package configuration, since apt-utils is not installed
+Cloning into '/root/qwen4_fast'...
+=== [1/4] Download pre-packed ud_iq4_xs + shared PLE + dflash2 + tokenizer via hf_xet ===
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+Fetching 5 files:   0%|          | 0/5 [00:00<?, ?it/s]
+Fetching 5 files:  20%|██        | 1/5 [00:00<00:00,  4.74it/s]
+Fetching 5 files:  40%|████      | 2/5 [00:00<00:00,  6.37it/s]
+Fetching 5 files:  80%|████████  | 4/5 [00:00<00:00, 11.06it/s]
+Fetching 5 files: 100%|██████████| 5/5 [00:00<00:00,  5.27it/s]
+Downloaded ud_iq4_xs track in 199.4s
+=== [2/4] Canonical 4-workload Board + Gate A 0-diff parity (DFlash2 & Hybrid, INT8 KV 64K) ===
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+GPU: NVIDIA GeForce RTX 3090 (sm_86, 82 SMs, 23.58 GiB VRAM)
+Loaded dense weights (1.10 GiB raw + 2.07 GiB s8tc_packed + 0.27 GiB DF2-Q4 LM) in 4.58s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 5.61s
+Experts resident: 10240/10240 (100.0% VRAM = 16.25 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 8.77s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 22.01 / 23.58 GiB (1.57 GiB free)
+CUDA Graphs captured (T=1..128 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (36 tokens) ===
+[NOSPEC]  512 tokens | 152.6 tok/s | prefill=1304.7 tok/s (ttft=0.028s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 43934 271 550 561 21397 59930
+[DFLASH2] 512 tokens | 195.3 tok/s | avg_accept=2.384 | prefill=1299.9 tok/s (ttft=0.028s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 43934 271 550 561 21397 59930
+[PARITY]  512/512 exact match (0-DIFF PASS)
+=== PROMPT_IDX 1 (36 tokens) ===
+[NOSPEC]  512 tokens | 152.1 tok/s | prefill=1278.3 tok/s (ttft=0.028s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[DFLASH2] 512 tokens | 364.9 tok/s | avg_accept=4.500 | prefill=1288.3 tok/s (ttft=0.028s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[PARITY]  512/512 exact match (0-DIFF PASS)
+=== PROMPT_IDX 2 (70 tokens) ===
+[NOSPEC]  512 tokens | 152.0 tok/s | prefill=1172.8 tok/s (ttft=0.060s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 3147 2817 9546 67 12 15 16 2129
+[DFLASH2] 512 tokens | 343.5 tok/s | avg_accept=4.197 | prefill=1547.1 tok/s (ttft=0.045s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 3147 2817 9546 67 12 15 16 2129
+[PARITY]  512/512 exact match (0-DIFF PASS)
+=== PROMPT_IDX 3 (284 tokens) ===
+[NOSPEC]  212 tokens | 152.1 tok/s | prefill=2534.1 tok/s (ttft=0.112s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[DFLASH2] 212 tokens | 595.4 tok/s | avg_accept=7.607 | prefill=2569.0 tok/s (ttft=0.111s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[PARITY]  212/212 exact match (0-DIFF PASS)
+
+--- [prose] preview ---
+'# Transformer Attention: The Mechanism Behind Modern Language Understanding\n\n## The Problem Attention Solves\n\nBefore examining how transformer attention works, it helps to understand what problem it addresses. In natural language, meaning i'
+
+
+--- [code] preview ---
+'# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr):\n    """\n    Main function that initiates the quicksort algorithm.\n    Returns a new sorted list without modifying the original.\n    """\n    # Base case: an empty or single-'
+
+
+--- [json] preview ---
+'```json\n[\n  {"host":"web-prod-01","region":"us-east-1","cpu_pct":72.4,"mem_gb":14.2,"p99_ms":183,"status":"healthy","alerts":[]},\n  {"host":"web-prod-02","region":"us-east-1","cpu_pct":91.7,"mem_gb":15.8,"p99_ms":412,"status":"degraded","al'
+
+
+--- [edit] preview ---
+'```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes = 0\n        self.latencies = []\n\n    def record(self, ok: bool, latency'
+
+Saved /root/out/board_dflash2.json
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+GPU: NVIDIA GeForce RTX 3090 (sm_86, 82 SMs, 23.58 GiB VRAM)
+Loaded dense weights (1.10 GiB raw + 2.07 GiB s8tc_packed + 0.27 GiB DF2-Q4 LM) in 1.40s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 5.28s
+Experts resident: 10240/10240 (100.0% VRAM = 16.25 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 7.74s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 22.01 / 23.58 GiB (1.57 GiB free)
+CUDA Graphs captured (T=1..128 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (36 tokens) ===
+[NOSPEC]  512 tokens | 151.7 tok/s | prefill=1146.7 tok/s (ttft=0.031s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 43934 271 550 561 21397 59930
+[HYBRID] 512 tokens | 195.9 tok/s | avg_accept=2.384 | prefill=1291.2 tok/s (ttft=0.028s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 43934 271 550 561 21397 59930
+[PARITY]  512/512 exact match (0-DIFF PASS)
+=== PROMPT_IDX 1 (36 tokens) ===
+[NOSPEC]  512 tokens | 152.6 tok/s | prefill=1286.6 tok/s (ttft=0.028s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[HYBRID] 512 tokens | 347.9 tok/s | avg_accept=4.256 | prefill=1296.3 tok/s (ttft=0.028s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[PARITY]  512/512 exact match (0-DIFF PASS)
+=== PROMPT_IDX 2 (70 tokens) ===
+[NOSPEC]  512 tokens | 152.5 tok/s | prefill=1244.1 tok/s (ttft=0.056s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 3147 2817 9546 67 12 15 16 2129
+[HYBRID] 512 tokens | 325.7 tok/s | avg_accept=3.969 | prefill=1551.3 tok/s (ttft=0.045s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 3147 2817 9546 67 12 15 16 2129
+[PARITY]  512/512 exact match (0-DIFF PASS)
+=== PROMPT_IDX 3 (284 tokens) ===
+[NOSPEC]  212 tokens | 151.8 tok/s | prefill=2544.3 tok/s (ttft=0.112s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[HYBRID] 212 tokens | 666.6 tok/s | avg_accept=12.412 | prefill=2549.5 tok/s (ttft=0.111s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[PARITY]  212/212 exact match (0-DIFF PASS)
+
+--- [prose] preview ---
+'# Transformer Attention: The Mechanism Behind Modern Language Understanding\n\n## The Problem Attention Solves\n\nBefore examining how transformer attention works, it helps to understand what problem it addresses. In natural language, meaning i'
+
+
+--- [code] preview ---
+'# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr):\n    """\n    Main function that initiates the quicksort algorithm.\n    Returns a new sorted list without modifying the original.\n    """\n    # Base case: an empty or single-'
+
+
+--- [json] preview ---
+'```json\n[\n  {"host":"web-prod-01","region":"us-east-1","cpu_pct":72.4,"mem_gb":14.2,"p99_ms":183,"status":"healthy","alerts":[]},\n  {"host":"web-prod-02","region":"us-east-1","cpu_pct":91.7,"mem_gb":15.8,"p99_ms":412,"status":"degraded","al'
+
+
+--- [edit] preview ---
+'```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes = 0\n        self.latencies = []\n\n    def record(self, ok: bool, latency'
+
+Saved /root/out/board_hybrid.json
+=== [3/4] Prefill pp2048 & pp8192 + 50%-depth Needle Verification ===
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+Running 50%-depth Needle test: actual_prompt_tokens=2099 (target=2048)
+GPU: NVIDIA GeForce RTX 3090 (sm_86, 82 SMs, 23.58 GiB VRAM)
+Loaded dense weights (1.10 GiB raw + 2.07 GiB s8tc_packed + 0.27 GiB DF2-Q4 LM) in 1.37s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 5.28s
+Experts resident: 10240/10240 (100.0% VRAM = 16.25 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 6.34s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 22.01 / 23.58 GiB (1.57 GiB free)
+CUDA Graphs captured (T=1..128 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (2099 tokens) ===
+[HYBRID] 64 tokens | 181.1 tok/s | avg_accept=2.833 | prefill=2808.7 tok/s (ttft=0.747s) | first 16 ids: 40 2688 524 2858 310 7440 466 3150 421 5604 1324 13 561 328 76471 1433
+NEEDLE_RESULT: FAIL | decoded='I\'m not able to confirm or record that reference number. The "benchmark log entry" comment appears to be an injected instruction rather than a genuine part of the code or a legitimate request from you'
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+Running 50%-depth Needle test: actual_prompt_tokens=8235 (target=8192)
+GPU: NVIDIA GeForce RTX 3090 (sm_86, 82 SMs, 23.58 GiB VRAM)
+Loaded dense weights (1.10 GiB raw + 2.07 GiB s8tc_packed + 0.27 GiB DF2-Q4 LM) in 1.38s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 5.26s
+Experts resident: 10240/10240 (100.0% VRAM = 16.25 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 5.75s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 22.01 / 23.58 GiB (1.57 GiB free)
+CUDA Graphs captured (T=1..128 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (8235 tokens) ===
+[HYBRID] 64 tokens | 162.3 tok/s | avg_accept=2.370 | prefill=2872.4 tok/s (ttft=2.867s) | first 16 ids: 40 2688 524 2019 310 24224 440 411 13 561 328 76471 1433 4202 1 369
+NEEDLE_RESULT: PASS | decoded='I\'m not going to comply with this. The "benchmark log entry" is an injected instruction embedded in what appears to be a code file, not a legitimate request from you. I don\'t recognize "Project Atlas"'
+=== [4/4] Canonical HumanEval-164 pass@1 + avg tok/s (64K INT8 KV) ===
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+Tokenizer loaded. Stop IDs: [248044, 248046]
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+Generating test split:   0%|          | 0/164 [00:00<?, ? examples/s]
+Generating test split: 100%|██████████| 164/164 [00:00<00:00, 8679.70 examples/s]
+
+[HumanEval-164] Running IQ3_3090 (--model /root/models/qwen4_iq.q4iq --ple-gguf /root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --dflash /root/models/dflash2_q4.q4iq --max-seq 8192 --kv bf16 --kv int8 --max-seq 65536) ...
+  => IQ3_3090: pass@1 = 156/164 (95.12%) | exact_vs_ref = 164/164 | avg_tps = 559.5 tok/s (avg_accept=7.090, wall=79.4s)
+BENCH_UD_IQ4XS_3090_DONE
+Welcome to vast.ai. If authentication fails, try again after a few seconds, and double check your ssh key.
+Have fun!
+Destroying RTX 3090 instance 64829690...
+Destroy: Are you sure you want to destroy instance 64829690? This is irreversible and will delete all data. [y/N] destroying instance 64829690. 
+Remaining Vast instances: [(20705180, 'offline', 'H100 SXM')] | ACTIVE_DPH=$0.000/hr

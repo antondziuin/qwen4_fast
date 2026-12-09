@@ -10,6 +10,7 @@
 // - Full CUDA Graph capture for B=1 decode, B=8 target verify, and DFlash2 drafting
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstdio>
@@ -53,6 +54,7 @@
 #include "kernels_w21.cuh"
 #include "kernels_w21c.cuh"
 #include "kernels_w22_qsa.cuh"
+#include "sampling.cuh"
 
 using namespace q4;
 
@@ -594,6 +596,16 @@ struct Qwen4Engine {
     int64_t*       h_pred_pin = nullptr;       // [16] pinned host staging for D2H verify results
     int64_t*       d_tok_in = nullptr;         // [MAX_B]
     int64_t*       d_tok_out = nullptr;        // [MAX_B]
+    // Exact Qwen4 top-k / top-p / temp sampling buffers (allocated only when enable_sampling==true)
+    bool           enable_sampling = false;
+    q4_sample::SampleConfig sample_cfg;
+    float*         d_sample_logits = nullptr;  // [MAX_B, VOCAB_SIZE]
+    float*         d_topk_part_v   = nullptr;  // [MAX_B, 64 * 64]
+    int*           d_topk_part_i   = nullptr;  // [MAX_B, 64 * 64]
+    float*         d_topk_v        = nullptr;  // [MAX_B, 64]
+    int*           d_topk_i        = nullptr;  // [MAX_B, 64]
+    float*         h_topk_v_pin    = nullptr;  // [MAX_B, 64]
+    int*           h_topk_i_pin    = nullptr;  // [MAX_B, 64]
 
     // Pre-captured static CUDA Graphs (ZERO CPU launch overhead!)
     cudaGraphExec_t graph_b1 = nullptr;
@@ -939,6 +951,13 @@ struct Qwen4Engine {
         if (h_pos_pin) cudaFreeHost(h_pos_pin);
         if (h_tok_pin) cudaFreeHost(h_tok_pin);
         if (h_pred_pin) cudaFreeHost(h_pred_pin);
+        if (h_topk_v_pin) cudaFreeHost(h_topk_v_pin);
+        if (h_topk_i_pin) cudaFreeHost(h_topk_i_pin);
+        if (d_sample_logits) cudaFree(d_sample_logits);
+        if (d_topk_part_v) cudaFree(d_topk_part_v);
+        if (d_topk_part_i) cudaFree(d_topk_part_i);
+        if (d_topk_v) cudaFree(d_topk_v);
+        if (d_topk_i) cudaFree(d_topk_i);
         if (ev_fork) cudaEventDestroy(ev_fork);
         if (ev_join) cudaEventDestroy(ev_join);
         if (ev_rb_fork) cudaEventDestroy(ev_rb_fork);
@@ -1326,6 +1345,16 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaHostAlloc(&h_pred_pin, 16 * sizeof(int64_t), cudaHostAllocDefault));
         CUDA_CHECK(cudaMalloc(&d_tok_in,      MAX_B * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_tok_out,     MAX_B * sizeof(int64_t)));
+        if (enable_sampling) {
+            using namespace q4_sample;
+            CUDA_CHECK(cudaMalloc(&d_sample_logits, (size_t)MAX_B * VOCAB_SIZE * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_topk_part_v,   (size_t)MAX_B * SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_topk_part_i,   (size_t)MAX_B * SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_topk_v,        (size_t)MAX_B * SAMPLE_TOPK * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_topk_i,        (size_t)MAX_B * SAMPLE_TOPK * sizeof(int)));
+            CUDA_CHECK(cudaHostAlloc(&h_topk_v_pin, (size_t)MAX_B * SAMPLE_TOPK * sizeof(float), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_topk_i_pin, (size_t)MAX_B * SAMPLE_TOPK * sizeof(int),   cudaHostAllocDefault));
+        }
         CUDA_CHECK(cudaMalloc(&d_hyper,       MAX_B * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_hyper_norm,  MAX_B * HC_DIM * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_hc_down,     MAX_B * HC_LOWRANK * sizeof(__nv_bfloat16)));
@@ -2443,7 +2472,15 @@ struct Qwen4Engine {
                 ));
             }
             run_hc_mix<1>(hc_mixer, 1, false, false);
-            if (target_jmeans_lm) {
+            if (enable_sampling) {
+                k_tc_lmhead_logits_bf16<<<510, 128, 0, stream>>>(d_x_in, lm_head, d_sample_logits, 1);
+                q4_sample::k_logits_topk64_stage1<<<dim3(q4_sample::SAMPLE_TOPK_PARTS, 1), 256, 0, stream>>>(
+                    d_sample_logits, d_topk_part_v, d_topk_part_i
+                );
+                q4_sample::k_logits_topk64_stage2<<<1, 256, 0, stream>>>(
+                    d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, d_tok_out
+                );
+            } else if (target_jmeans_lm) {
                 k_jm_quant_and_preseed_bf16<<<1, 256, 0, stream>>>(
                     d_x_in, lm_head, nullptr, nullptr,
                     d_x_mxfp8_w, d_x_mxfp8_s, d_jm_x_hat_norm, d_jm_x_err_norm,
@@ -2876,7 +2913,15 @@ struct Qwen4Engine {
             // Final HC Mixer -> d_x_in [B, 2048]
             run_hc_mix<B_T>(hc_mixer, B, false, false);
             // Target LM-Head Argmax -> d_tok_out [B] (UNIFIED B=1 & B=8!)
-            if (target_jmeans_lm) {
+            if (enable_sampling) {
+                k_tc_lmhead_logits_bf16<<<510, 128, 0, stream>>>(d_x_in, lm_head, d_sample_logits, B);
+                q4_sample::k_logits_topk64_stage1<<<dim3(q4_sample::SAMPLE_TOPK_PARTS, B), 256, 0, stream>>>(
+                    d_sample_logits, d_topk_part_v, d_topk_part_i
+                );
+                q4_sample::k_logits_topk64_stage2<<<B, 256, 0, stream>>>(
+                    d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, d_tok_out
+                );
+            } else if (target_jmeans_lm) {
                 const int JM_BLOCKS = (B == 1) ? 510 : 680; // B=1: 3x170 waves; B=8: 4x170 waves for fast tau convergence!
                 k_jm_quant_and_preseed_bf16<<<B, 256, 0, stream>>>(
                     d_x_in, lm_head,
@@ -3211,6 +3256,8 @@ struct Qwen4Engine {
         std::vector<int64_t> hist;
         hist.reserve(prompt_ids.size() + max_new_tokens);
 
+        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        std::mt19937_64 rng(sample_cfg.seed);
         const bool use_short_graph = (qsa_sparse && kv_mode != 0 && (int)prompt_ids.size() + max_new_tokens <= QSA_TOKEN_BUDGET + 3);
         auto pt0 = std::chrono::high_resolution_clock::now();
         int pos = 0;
@@ -3225,9 +3272,16 @@ struct Qwen4Engine {
                 for (int i = 0; i < chunk; ++i) hist.push_back(prompt_ids[pos + i]);
                 pos += chunk;
                 if (is_last) {
-                    CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    next_tok = h_pred_pin[0];
+                    if (use_sampling) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        next_tok = h_pred_pin[0];
+                    }
                 }
             }
         } else {
@@ -3241,9 +3295,17 @@ struct Qwen4Engine {
                 for (int i = 0; i < chunk; ++i) hist.push_back(prompt_ids[pos + i]);
                 pos += chunk;
                 if (is_last) {
-                    CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    next_tok = h_pred_pin[chunk - 1];
+                    if (use_sampling) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        int off = (chunk - 1) * q4_sample::SAMPLE_TOPK;
+                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg), rng);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        next_tok = h_pred_pin[chunk - 1];
+                    }
                 }
             }
         }
@@ -3265,9 +3327,16 @@ struct Qwen4Engine {
             CUDA_CHECK(cudaGraphLaunch(b1_g, stream));
             hist.push_back(next_tok);
             pos++;
-            CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            next_tok = h_pred_pin[0];
+            if (use_sampling) {
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                next_tok = h_pred_pin[0];
+            }
             gen.push_back(next_tok);
             if (stream_tokens) { printf("T %lld\n", (long long)next_tok); fflush(stdout); }
         }
@@ -3296,6 +3365,8 @@ struct Qwen4Engine {
         std::vector<int64_t> hist;
         hist.reserve(prompt_ids.size() + max_new_tokens + 16);
 
+        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        std::mt19937_64 rng(sample_cfg.seed);
         const bool use_short_graph = (qsa_sparse && kv_mode != 0 && (int)prompt_ids.size() + max_new_tokens <= QSA_TOKEN_BUDGET + 3);
         auto pt0 = std::chrono::high_resolution_clock::now();
         int pos = 0;
@@ -3325,9 +3396,16 @@ struct Qwen4Engine {
                 for (int i = 0; i < chunk; ++i) hist.push_back(prompt_ids[pos + i]);
                 pos += chunk;
                 if (is_last) {
-                    CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    anchor_tok = h_pred_pin[0];
+                    if (use_sampling) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        anchor_tok = h_pred_pin[0];
+                    }
                 }
             }
         } else {
@@ -3343,9 +3421,17 @@ struct Qwen4Engine {
                 for (int i = 0; i < chunk; ++i) hist.push_back(prompt_ids[pos + i]);
                 pos += chunk;
                 if (is_last) {
-                    CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    anchor_tok = h_pred_pin[chunk - 1];
+                    if (use_sampling) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        int off = (chunk - 1) * q4_sample::SAMPLE_TOPK;
+                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg), rng);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        anchor_tok = h_pred_pin[chunk - 1];
+                    }
                 }
             }
         }
@@ -3429,20 +3515,53 @@ struct Qwen4Engine {
                 }
             }
 
-            // Read proposed block & target greedy predictions (128 bytes total via pinned DMA)
+            // Read proposed block & target predictions (pinned DMA)
             CUDA_CHECK(cudaMemcpyAsync(h_pred_pin,     d_df_block_ids, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(h_pred_pin + 8, d_tok_out,      8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            if (use_sampling) {
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)8 * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)8 * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(h_pred_pin + 8, d_tok_out, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            }
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             const int64_t* block_toks   = h_pred_pin;
-            const int64_t* target_preds = h_pred_pin + 8;
-
-            // Exact lossless greedy verification:
             int acc_len = 1;
-            while (acc_len < 8 && block_toks[acc_len] == target_preds[acc_len - 1]) {
-                acc_len++;
+            int64_t next_anchor = 0;
+            if (use_sampling) {
+                // Exact lossless Leviathan et al. (2023) speculative verification against target top-k/top-p/temp dist!
+                bool rejected = false;
+                for (int k = 0; k < 7; ++k) {
+                    auto dist = q4_sample::build_sample_dist(
+                        h_topk_v_pin + k * q4_sample::SAMPLE_TOPK,
+                        h_topk_i_pin + k * q4_sample::SAMPLE_TOPK,
+                        sample_cfg
+                    );
+                    int64_t rej_tok = 0;
+                    if (q4_sample::spec_verify_sample(dist, block_toks[k + 1], rng, rej_tok)) {
+                        acc_len++;
+                    } else {
+                        next_anchor = rej_tok;
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    auto dist7 = q4_sample::build_sample_dist(
+                        h_topk_v_pin + 7 * q4_sample::SAMPLE_TOPK,
+                        h_topk_i_pin + 7 * q4_sample::SAMPLE_TOPK,
+                        sample_cfg
+                    );
+                    next_anchor = q4_sample::sample_from_dist(dist7, rng);
+                }
+            } else {
+                const int64_t* target_preds = h_pred_pin + 8;
+                // Exact lossless greedy verification:
+                while (acc_len < 8 && block_toks[acc_len] == target_preds[acc_len - 1]) {
+                    acc_len++;
+                }
+                next_anchor = target_preds[acc_len - 1];
             }
-            int64_t next_anchor = target_preds[acc_len - 1];
 
             // Defer commit+rollback to overlap 100% behind next step's DFlash2 draft!
             pending_acc = acc_len;
@@ -3526,7 +3645,8 @@ struct Qwen4Engine {
         };
 
         auto profile_B = [&](auto tag_B, int B, const char* label) {
-            constexpr int BT = decltype(tag_B)::value;
+            using TagB = decltype(tag_B);
+            constexpr int BT = TagB::value;
             const auto& gdn_l = layers[0];
             const auto& qsa_l = layers[3];
             set_pos_async(64);
@@ -3540,7 +3660,7 @@ struct Qwen4Engine {
             CUDA_CHECK(cudaMemcpy(&num_act, &d_wl->num_active, sizeof(int), cudaMemcpyDeviceToHost));
 
             double t_hc1 = time_fn([&]() {
-                run_hc_mix<BT>(gdn_l.ahc, B, true, attn_mode != 2, false);
+                run_hc_mix<TagB::value>(gdn_l.ahc, B, true, attn_mode != 2, false);
                 k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, d_out_part8, nullptr, nullptr, gdn_l.mhc.norm, d_hyper_norm,
                     hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr, d_hc_inj_w
@@ -3636,7 +3756,7 @@ struct Qwen4Engine {
             });
             double t_qsa_attn = time_fn([&]() {
                 dispatch_qsa_kvappend(0, d_qkvz, qsa_l.attn_q_norm, qsa_l.attn_k_norm, d_q_rot, d_attn_gate, d_pos, -1, B);
-                dispatch_qsa_splitkv<BT>(0, B, d_pos, false);
+                dispatch_qsa_splitkv<TagB::value>(0, B, d_pos, false);
             });
             double t_moe_route = time_fn([&]() {
                 launch_pdl(use_pdl, k_tc_bf16_router_lastblk, dim3(NUM_EXPERTS / 16, 8), dim3(128), 0, stream,
@@ -3782,12 +3902,12 @@ struct Qwen4Engine {
             // TRUE COLD 40-LAYER COMPONENT PROFILER (cycles all 40 layers' real weights -> ZERO L2 cheating!)
             double c_hc = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    run_hc_mix<BT>(layers[l].ahc, B, true, attn_mode != 2, false);
+                    run_hc_mix<TagB::value>(layers[l].ahc, B, true, attn_mode != 2, false);
                     k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
                         d_hyper, d_out_part8, nullptr, nullptr, layers[l].mhc.norm, d_hyper_norm,
                         hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr, d_hc_inj_w
                     );
-                    run_hc_mix<BT>(layers[l].mhc, B, true, shared_mode != 0, !moe_w4a4);
+                    run_hc_mix<TagB::value>(layers[l].mhc, B, true, shared_mode != 0, !moe_w4a4);
                     k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
                         d_hyper, d_out_part8, nullptr, nullptr, layers[l].ahc.norm, d_hyper_norm,
                         hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr, d_hc_inj_w
@@ -4184,7 +4304,80 @@ struct Qwen4Engine {
         }
         fflush(stdout);
     }
+
+    void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
 };
+
+__global__ void __launch_bounds__(128) k_dump_lm_logits_bf16_to_fp16(
+    const __nv_bfloat16* __restrict__ X,  // [C, HIDDEN_SIZE]
+    const __nv_bfloat16* __restrict__ W,  // [VOCAB_SIZE, HIDDEN_SIZE]
+    __half* __restrict__ out,             // [C, VOCAB_SIZE]
+    int C
+) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int b = blockIdx.y;
+    if (row >= VOCAB_SIZE || b >= C) return;
+    int lane = threadIdx.x & 31;
+    const uint4* xp = reinterpret_cast<const uint4*>(X + (size_t)b * HIDDEN_SIZE);
+    const uint4* wp = reinterpret_cast<const uint4*>(W + (size_t)row * HIDDEN_SIZE);
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int k = lane; k < HIDDEN_SIZE / 8; k += 32) {
+        uint4 xv = xp[k];
+        uint4 wv = wp[k];
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(x2[j]);
+            float2 fw = __bfloat1622float2(w2[j]);
+            acc = fmaf(fx.x, fw.x, acc);
+            acc = fmaf(fx.y, fw.y, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out[(size_t)b * VOCAB_SIZE + row] = __float2half_rn(acc);
+}
+
+void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
+    constexpr int CHUNK = 64;
+    uint32_t total_toks = 0;
+    for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
+    FILE* fout = fopen(out_path.c_str(), "wb");
+    if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
+    uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
+    fwrite(hdr, sizeof(uint32_t), 4, fout);
+
+    __half* d_logits_f16 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_logits_f16, (size_t)CHUNK * VOCAB_SIZE * sizeof(__half)));
+    std::vector<uint16_t> h_f16((size_t)CHUNK * VOCAB_SIZE);
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (const auto& pr : prompts) {
+        reset_state();
+        int N = (int)pr.size();
+        for (int pos = 0; pos < N; pos += CHUNK) {
+            int C = std::min(CHUNK, N - pos);
+            int64_t ple_a = (pos >= 2) ? pr[pos - 2] : PLE_EOS_TOKEN_ID;
+            int64_t ple_b = (pos >= 1) ? pr[pos - 1] : PLE_EOS_TOKEN_ID;
+            forward_prefill_chunk(pr.data() + pos, C, pos, ple_a, ple_b, false, false);
+            run_pf_hc_mix(hc_mixer, C, false, false, false);
+            k_dump_lm_logits_bf16_to_fp16<<<dim3((VOCAB_SIZE + 3) / 4, C), 128, 0, stream>>>(
+                d_pf_x_in, lm_head, d_logits_f16, C
+            );
+            size_t tot = (size_t)C * VOCAB_SIZE;
+            CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
+        }
+    }
+    fclose(fout);
+    CUDA_CHECK(cudaFree(d_logits_f16));
+    double sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), sec);
+    fflush(stdout);
+}
 
 // ============================================================================
 // CLI Entrypoint: takes comma-separated prompt token IDs, runs nospec or dflash2
@@ -4228,10 +4421,13 @@ int main(int argc, char** argv) {
     bool l2pin               = false;
     bool do_profile          = false;
     bool serve_stdin         = false;
+    std::string dump_logits  = "";
     int  max_seq             = 262144;
     int  kv_mode             = -1;
     bool qsa_sparse          = true;
     bool no_chunked_prefill  = false;
+    bool allow_sampling      = false;
+    q4_sample::SampleConfig sample_cfg;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -4297,6 +4493,12 @@ int main(int argc, char** argv) {
         else if (a == "--l2pin") l2pin = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--serve-stdin") serve_stdin = true;
+        else if (a == "--dump-logits" && i + 1 < argc) dump_logits = argv[++i];
+        else if (a == "--allow-sampling") allow_sampling = true;
+        else if (a == "--temp" && i + 1 < argc) { sample_cfg.temp = (float)atof(argv[++i]); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
+        else if (a == "--top-p" && i + 1 < argc) sample_cfg.top_p = (float)atof(argv[++i]);
+        else if (a == "--top-k" && i + 1 < argc) sample_cfg.top_k = atoi(argv[++i]);
+        else if (a == "--seed" && i + 1 < argc) sample_cfg.seed = (uint64_t)std::strtoull(argv[++i], nullptr, 10);
     }
 
     auto parse_ids = [](const std::string& s) {
@@ -4360,6 +4562,8 @@ int main(int argc, char** argv) {
     eng.kv_mode          = kv_mode;
     eng.qsa_sparse       = qsa_sparse;
     eng.use_chunked_prefill = !no_chunked_prefill;
+    eng.enable_sampling  = allow_sampling;
+    eng.sample_cfg       = sample_cfg;
     if (!stop_ids_str.empty()) {
         for (int64_t sid : parse_ids(stop_ids_str)) eng.stop_ids.insert(sid);
     }
@@ -4367,6 +4571,11 @@ int main(int argc, char** argv) {
 
     if (do_profile) {
         eng.run_profile();
+        return 0;
+    }
+
+    if (!dump_logits.empty()) {
+        eng.dump_logits(prompts, dump_logits);
         return 0;
     }
 
@@ -4378,6 +4587,7 @@ int main(int argc, char** argv) {
 
     if (serve_stdin) {
         const auto default_stops = eng.stop_ids;
+        const auto default_sample = eng.sample_cfg;
         printf("READY\n");
         fflush(stdout);
         std::string line;
@@ -4388,7 +4598,32 @@ int main(int argc, char** argv) {
             std::istringstream iss(line);
             std::string cmd, req_mode, req_stops, req_ids;
             int req_max_new = 512;
-            if (!(iss >> cmd >> req_mode >> req_max_new >> req_stops >> req_ids) || cmd != "GEN") {
+            eng.sample_cfg = default_sample;
+            if (!(iss >> cmd)) {
+                printf("ERR bad_request\n");
+                fflush(stdout);
+                continue;
+            }
+            if (cmd == "GEN_S") {
+                float r_temp = 0.0f, r_top_p = 1.0f;
+                int r_top_k = 0;
+                uint64_t r_seed = 42ULL;
+                if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops >> req_ids)) {
+                    printf("ERR bad_request\n");
+                    fflush(stdout);
+                    continue;
+                }
+                eng.sample_cfg.temp  = r_temp;
+                eng.sample_cfg.top_p = r_top_p;
+                eng.sample_cfg.top_k = r_top_k;
+                eng.sample_cfg.seed  = r_seed;
+            } else if (cmd == "GEN") {
+                if (!(iss >> req_mode >> req_max_new >> req_stops >> req_ids)) {
+                    printf("ERR bad_request\n");
+                    fflush(stdout);
+                    continue;
+                }
+            } else {
                 printf("ERR bad_request\n");
                 fflush(stdout);
                 continue;
