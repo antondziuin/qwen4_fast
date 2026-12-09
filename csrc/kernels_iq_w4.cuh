@@ -2461,6 +2461,9 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
 }
 
 // High-occupancy GDN Conv1D (128 threads/block or 64 threads/block, optional inline qkvz_save -> 0 D2D memcpy!)
+// Exp 8.1a (WRITE_ONLY_SAVE=true): during verify, write post-conv QKV ONLY to qkvz_save (skip dead write to qkvz[0..8191],
+// saving 3.93-7.86 MB/step of global writes while leaving qkvz[8192..12287] = z intact for k_gdn_norm_gate_q8!).
+template<bool WRITE_ONLY_SAVE = false>
 __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     __nv_bfloat16* __restrict__ qkvz,       // [B, 12288]
     const float* __restrict__ conv_w,       // [8192, 4] F32
@@ -2493,8 +2496,13 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
             float v0 = (p3 >= 0) ? pre[p3] : ((p2 >= 0) ? h2 : ((p1 >= 0) ? h1 : h0));
             float y = fmaf(v0, w0, fmaf(v1, w1, fmaf(v2, w2, x * w3)));
             __nv_bfloat16 y_bf = __float2bfloat16(silu_f32(y));
-            qkvz[(size_t)b * 12288 + c] = y_bf;
-            if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+            if constexpr (WRITE_ONLY_SAVE) {
+                if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+                else                      qkvz[(size_t)b * 12288 + c] = y_bf;
+            } else {
+                qkvz[(size_t)b * 12288 + c] = y_bf;
+                if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+            }
         }
         return;
     }
@@ -2504,8 +2512,13 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
         if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
         float y = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3)));
         __nv_bfloat16 y_bf = __float2bfloat16(silu_f32(y));
-        qkvz[(size_t)b * 12288 + c] = y_bf;
-        if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+        if constexpr (WRITE_ONLY_SAVE) {
+            if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+            else                      qkvz[(size_t)b * 12288 + c] = y_bf;
+        } else {
+            qkvz[(size_t)b * 12288 + c] = y_bf;
+            if (qkvz_save != nullptr) qkvz_save[(size_t)b * 12288 + c] = y_bf;
+        }
         h0 = h1; h1 = h2; h2 = x;
         if (b + 1 == commit_n) { s0 = h0; s1 = h1; s2 = h2; }
     }

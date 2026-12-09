@@ -325,6 +325,9 @@ struct Qwen4IQEngine {
     bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=8
     bool  router_fuse         = true; // Phase 7 (Exp 7.3): fused warp-per-token router topk8+group for B=2..8
     bool  sh_gate_fuse        = true; // Phase 7 (Exp 7.4a): fuse sh_gate_dot + swiglu_512_to_q8 (-40 launches/step)
+    bool  gdn_save_only       = true; // Phase 8 (Exp 8.1a): skip redundant GDN qkvz[0..8191] write during verify (-3.93 MB/step)
+    bool  hc_comb_spec        = true; // Phase 8 (Exp 8.1b): specialized k_hc_combine_cvec_norm_q8_spec<HAS_MOE,HAS_CVEC,HAS_Q8> (80x/step)
+    bool  df_embed_fuse       = true; // Phase 8 (Exp 8.1c): fused DFlash2 uint4 UVA embed+rmsnorm + 8-warp swiglu_6144_q8_v2
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -2005,13 +2008,21 @@ struct Qwen4IQEngine {
                         d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
                         d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
                 } else {
+                    const __nv_bfloat16* gdn_qkv_src = d_gdn_qkvz;
                     if (gdn_v2) {
-                        k_gdn_conv1d_silu_fast_iq<<<128, 64, 0, stream>>>(
-                            d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
-                            is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg,
-                            is_verify ? d_gdn_qkvz_save[gi] : nullptr);
+                        if (gdn_save_only && is_verify) {
+                            k_gdn_conv1d_silu_fast_iq<true><<<128, 64, 0, stream>>>(
+                                d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
+                                d_gdn_preconv[gi], B, 0, tree_arg, d_gdn_qkvz_save[gi]);
+                            gdn_qkv_src = d_gdn_qkvz_save[gi];
+                        } else {
+                            k_gdn_conv1d_silu_fast_iq<false><<<128, 64, 0, stream>>>(
+                                d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
+                                is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg,
+                                is_verify ? d_gdn_qkvz_save[gi] : nullptr);
+                        }
                     } else {
-                        k_gdn_conv1d_silu_fast_iq<<<64, 128, 0, stream>>>(
+                        k_gdn_conv1d_silu_fast_iq<false><<<64, 128, 0, stream>>>(
                             d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
                             is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg);
                         if (is_verify) {
@@ -2024,7 +2035,7 @@ struct Qwen4IQEngine {
                         int n_ch  = (B + 63) / 64;
                         int C_pad = n_ch * 64;
                         k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
-                            d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            gdn_qkv_src, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                             d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
                         k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
                             d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
@@ -2032,12 +2043,12 @@ struct Qwen4IQEngine {
                     } else if (gdn_v2) {
                         if (tree_arg != nullptr) {
                             k_gdn_recurrence_v2_iq<true><<<dim3(32, 8), 256, 0, stream>>>(
-                                d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                gdn_qkv_src, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                                 d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi],
                                 d_gdn_core, B, tree_arg);
                         } else {
                             k_gdn_recurrence_v2_iq<false><<<dim3(32, 8), 256, 0, stream>>>(
-                                d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                gdn_qkv_src, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                                 d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi],
                                 d_gdn_core, B, nullptr);
                         }
@@ -2331,9 +2342,21 @@ struct Qwen4IQEngine {
 
             // Attn HC Combine + Next FFN HC Norm + Inline Q8_1
             prof_tic();
-            k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
-                d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
-                nullptr, 0.0f, lw.mhc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+            if (hc_comb_spec) {
+                if (need_dense_q8) {
+                    k_hc_combine_cvec_norm_q8_spec<false, false, true><<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                        nullptr, 0.0f, lw.mhc_norm, d_normed, d_q8_8192);
+                } else {
+                    k_hc_combine_cvec_norm_q8_spec<false, false, false><<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                        nullptr, 0.0f, lw.mhc_norm, d_normed, nullptr);
+                }
+            } else {
+                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                    nullptr, 0.0f, lw.mhc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+            }
 
             // FFN Hyper-Connection Input Mix (always emit d_q8_2048 for MoE_GU!)
             run_hc_down_inj(lw.mhc_down_inj);
@@ -2507,13 +2530,32 @@ struct Qwen4IQEngine {
             const int* dyn_topk = (moe_topk_thresh < 1.0f && moe_min_k < 8) ? d_topk_ids : nullptr;
             if (!is_verify && B > 64) {
                 k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out, dyn_topk);
-                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
-                    d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
-                    cvec_v, cvec_s, next_nw, d_normed, nullptr);
+                if (hc_comb_spec && cvec_v == nullptr) {
+                    k_hc_combine_cvec_norm_q8_spec<false, false, false><<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                        nullptr, 0.0f, next_nw, d_normed, nullptr);
+                } else {
+                    k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                        cvec_v, cvec_s, next_nw, d_normed, nullptr);
+                }
             } else {
-                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
-                    d_hyper, nullptr, d_moe_part8, d_sh_out, d_sh_gate_f32, d_inj_w,
-                    cvec_v, cvec_s, next_nw, d_normed, (l + 1 < NUM_LAYERS) ? d_q8_8192 : nullptr, dyn_topk);
+                block_q8_1* nq8 = (l + 1 < NUM_LAYERS) ? d_q8_8192 : nullptr;
+                if (hc_comb_spec && cvec_v == nullptr) {
+                    if (nq8 != nullptr) {
+                        k_hc_combine_cvec_norm_q8_spec<true, false, true><<<dim3(B, 4), 256, 0, stream>>>(
+                            d_hyper, nullptr, d_moe_part8, d_sh_out, d_sh_gate_f32, d_inj_w,
+                            nullptr, 0.0f, next_nw, d_normed, nq8, dyn_topk);
+                    } else {
+                        k_hc_combine_cvec_norm_q8_spec<true, false, false><<<dim3(B, 4), 256, 0, stream>>>(
+                            d_hyper, nullptr, d_moe_part8, d_sh_out, d_sh_gate_f32, d_inj_w,
+                            nullptr, 0.0f, next_nw, d_normed, nullptr, dyn_topk);
+                    }
+                } else {
+                    k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, nullptr, d_moe_part8, d_sh_out, d_sh_gate_f32, d_inj_w,
+                        cvec_v, cvec_s, next_nw, d_normed, nq8, dyn_topk);
+                }
             }
             prof_toc(StageProfiler::S_HC);
         }
@@ -2671,8 +2713,12 @@ struct Qwen4IQEngine {
     }
 
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
-        k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
-        k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+        if (df_embed_fuse) {
+            k_df_embed_block_rmsnorm_iq<<<8, 256, 0, stream>>>(d_df_anchor, d_embed, df_layers[0].in_norm, d_df_x, d_df_xn);
+        } else {
+            k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
+            k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+        }
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& dl = df_layers[l];
@@ -2708,7 +2754,11 @@ struct Qwen4IQEngine {
             matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
             matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
-            k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
+            if (df_embed_fuse) {
+                k_df_swiglu_6144_q8_v2<<<dim3(8, 24), 256, 0, stream>>>(d_df_gu, d_df_q8_6144);
+            } else {
+                k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
+            }
             matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
 
             const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
@@ -3409,6 +3459,9 @@ int main(int argc, char** argv) {
     bool  moe_dn4             = true; // Phase 7 (Exp 7.2a): compact MAX4 MoE Down v2 for B<=8
     bool  router_fuse         = true; // Phase 7 (Exp 7.3): fused warp-per-token router topk8+group for B=2..8
     bool  sh_gate_fuse        = true; // Phase 7 (Exp 7.4a): fuse sh_gate_dot + swiglu_512_to_q8 (-40 launches/step)
+    bool  gdn_save_only       = true; // Phase 8 (Exp 8.1a): skip redundant GDN qkvz[0..8191] write during verify (-3.93 MB/step)
+    bool  hc_comb_spec        = true; // Phase 8 (Exp 8.1b): specialized k_hc_combine_cvec_norm_q8_spec<HAS_MOE,HAS_CVEC,HAS_Q8> (80x/step)
+    bool  df_embed_fuse       = true; // Phase 8 (Exp 8.1c): fused DFlash2 uint4 UVA embed+rmsnorm + 8-warp swiglu_6144_q8_v2
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3470,6 +3523,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-moe-dn4")        moe_dn4      = false;
         else if (a == "--no-router-fuse")    router_fuse  = false;
         else if (a == "--no-sh-gate-fuse")   sh_gate_fuse = false;
+        else if (a == "--no-gdn-save-only")  gdn_save_only = false;
+        else if (a == "--no-hc-comb-spec")   hc_comb_spec  = false;
+        else if (a == "--no-df-embed-fuse")  df_embed_fuse = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3523,6 +3579,9 @@ int main(int argc, char** argv) {
     eng.moe_dn4         = moe_dn4;
     eng.router_fuse     = router_fuse;
     eng.sh_gate_fuse    = sh_gate_fuse;
+    eng.gdn_save_only   = gdn_save_only;
+    eng.hc_comb_spec    = hc_comb_spec;
+    eng.df_embed_fuse   = df_embed_fuse;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
