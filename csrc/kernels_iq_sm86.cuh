@@ -5027,10 +5027,11 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage2_iq(
     const float* __restrict__ part_vals,
     const int* __restrict__ part_ids,
     float* __restrict__ out_vals,
-    int64_t* __restrict__ out_ids
+    int64_t* __restrict__ out_ids,
+    int n_blocks = DF_TOPK_BLOCKS_IQ
 ) {
     int s = blockIdx.x, tid = threadIdx.x;
-    constexpr int N_TOT = DF_TOPK_BLOCKS_IQ * 16;
+    int N_TOT = n_blocks * 16;
     const float* pv = part_vals + (size_t)s * N_TOT;
     const int*   pi = part_ids  + (size_t)s * N_TOT;
     __shared__ int   picked[16];

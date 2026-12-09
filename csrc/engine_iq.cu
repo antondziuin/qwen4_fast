@@ -330,6 +330,7 @@ struct Qwen4IQEngine {
     bool  df_embed_fuse       = true; // Phase 8 (Exp 8.1c): fused DFlash2 uint4 UVA embed+rmsnorm + 8-warp swiglu_6144_q8_v2
     bool  qsa_f16tc_v2        = true; // Phase 8 (Exp 8.2a): 128-th half-warp parallel softmax + 4-barrier QSA FP16-TC prefill
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
+    bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -1750,8 +1751,9 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_df_q8_10240, (size_t)C_ex * 320 * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc(&d_df_q8_2048,  (size_t)C_ex * 64 * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc(&d_df_q8_6144,  8 * 192 * sizeof(block_q8_1)));
-            CUDA_CHECK(cudaMalloc(&d_df_part_v,   7 * DF_TOPK_BLOCKS_IQ * 16 * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_df_part_i,   7 * DF_TOPK_BLOCKS_IQ * 16 * sizeof(int)));
+            int df_part_cap = std::max(DF_TOPK_BLOCKS_IQ, 512);
+            CUDA_CHECK(cudaMalloc(&d_df_part_v,   7 * df_part_cap * 16 * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_df_part_i,   7 * df_part_cap * 16 * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_df_top16_v,  7 * 16 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_df_top16_i,  7 * 16 * sizeof(int64_t)));
             CUDA_CHECK(cudaMalloc(&d_df_anchor,   sizeof(int64_t)));
@@ -2463,7 +2465,7 @@ struct Qwen4IQEngine {
             } else {
                 if (!do_router_fuse) {
                     bool use_wl = (!exact_path);
-                    k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
+                    k_moe_group_tokens_wl<64><<<1, 256, 0, stream>>>(
                         d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
                         use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
                         use_wl ? d_tile_cnt : nullptr, use_wl ? d_n_tiles : nullptr);
@@ -2740,8 +2742,12 @@ struct Qwen4IQEngine {
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& dl = df_layers[l];
-            GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
-            matmul_iq(ac_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+            if (bf16_mmv512) {
+                k_bf16_mmv_1row_256<8, false><<<dim3(512, 1), 256, 0, stream>>>(dl.aconv_proj, d_df_xn, d_df_coeffs, 512, 2048, 8);
+            } else {
+                GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+                matmul_iq(ac_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+            }
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.aconv_base, d_df_c1, d_df_q8_2048, 0);
 
             matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
@@ -2768,8 +2774,12 @@ struct Qwen4IQEngine {
                 k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
             }
 
-            GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
-            matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+            if (bf16_mmv512) {
+                k_bf16_mmv_1row_256<8, false><<<dim3(512, 1), 256, 0, stream>>>(dl.mconv_proj, d_df_xn, d_df_coeffs, 512, 2048, 8);
+            } else {
+                GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+                matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+            }
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
             matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
             if (df_embed_fuse) {
@@ -2788,26 +2798,26 @@ struct Qwen4IQEngine {
             }
         }
 
-        // Wave 4: Coalesced INT8-TC DFlash2 Top-16 LM-Head (0.38 ms on Q4_0 copy, 0.58 ms on packed Q6_K!)
+        // Wave 4 + Exp 8.4: Coalesced INT8-TC DFlash2 Top-16 LM-Head (dynamic 6*sm_count blocks -> zero tail wave on 84 SMs!)
+        int df_blks = std::min(512, std::max(64, 6 * sm_count));
         if (d_df_lm_q4 != nullptr) {
             if (s8tc_pf) {
-                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0, true><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(
-                    d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit);
+                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0, true> <<<df_blks, 128, 0, stream>>>(d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_blks);
             } else {
-                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0, false><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(
-                    d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit);
+                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0, false><<<df_blks, 128, 0, stream>>>(d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_blks);
             }
         } else if (w_lm_head.is_s8tc) {
             if (s8tc_pf) {
-                #define CALL_DFLM_PF(GT) k_df_lmhead_topk16_stage1_packed<GT, true><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit)
+                #define CALL_DFLM_PF(GT) k_df_lmhead_topk16_stage1_packed<GT, true> <<<df_blks, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_blks)
                 DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_PF);
                 #undef CALL_DFLM_PF
             } else {
-                #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT, false><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit)
+                #define CALL_DFLM_P(GT)  k_df_lmhead_topk16_stage1_packed<GT, false><<<df_blks, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_blks)
                 DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
                 #undef CALL_DFLM_P
             }
         } else {
+            df_blks = DF_TOPK_BLOCKS_IQ;
             switch (w_lm_head.gtype) {
                 case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
                 case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
@@ -2817,7 +2827,7 @@ struct Qwen4IQEngine {
                 default: fprintf(stderr, "Unsupported lm_head gtype %u\n", w_lm_head.gtype); std::exit(1);
             }
         }
-        k_df_lmhead_topk16_stage2_iq<<<7, 128, 0, stream>>>(d_df_part_v, d_df_part_i, d_df_top16_v, d_df_top16_i);
+        k_df_lmhead_topk16_stage2_iq<<<7, 128, 0, stream>>>(d_df_part_v, d_df_part_i, d_df_top16_v, d_df_top16_i, df_blks);
 
         GMat hp_m{reinterpret_cast<const uint8_t*>(df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
         matmul_iq(hp_m, d_df_xn + HIDDEN_SIZE, nullptr, d_df_hproj, 7, false);
@@ -3482,6 +3492,7 @@ int main(int argc, char** argv) {
     bool  df_embed_fuse       = true; // Phase 8 (Exp 8.1c): fused DFlash2 uint4 UVA embed+rmsnorm + 8-warp swiglu_6144_q8_v2
     bool  qsa_f16tc_v2        = true; // Phase 8 (Exp 8.2a): 128-th half-warp parallel softmax + 4-barrier QSA FP16-TC prefill
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
+    bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3548,6 +3559,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-df-embed-fuse")  df_embed_fuse = false;
         else if (a == "--no-qsa-f16tc-v2")   qsa_f16tc_v2  = false;
         else if (a == "--no-pf-half-fuse")   pf_half_fuse  = false;
+        else if (a == "--no-bf16-mmv512")    bf16_mmv512   = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3606,6 +3618,7 @@ int main(int argc, char** argv) {
     eng.df_embed_fuse   = df_embed_fuse;
     eng.qsa_f16tc_v2    = qsa_f16tc_v2;
     eng.pf_half_fuse    = pf_half_fuse;
+    eng.bf16_mmv512     = bf16_mmv512;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);

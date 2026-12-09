@@ -976,9 +976,10 @@ template<int GTYPE, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,  // [7, 64]
-    float* __restrict__ part_vals,        // [7, DF_TOPK_BLOCKS_IQ, 16]
-    int* __restrict__ part_ids,           // [7, DF_TOPK_BLOCKS_IQ, 16]
-    int vocab_limit = VOCAB_SIZE
+    float* __restrict__ part_vals,        // [7, n_blocks, 16]
+    int* __restrict__ part_ids,           // [7, n_blocks, 16]
+    int vocab_limit = VOCAB_SIZE,
+    int n_blocks = DF_TOPK_BLOCKS_IQ
 ) {
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int gid = lane >> 2, gth = lane & 3;
@@ -1079,7 +1080,7 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed(
                     if (v > bv) { bv = v; bw = w; bk = k; }
                 }
             }
-            size_t dst = ((size_t)s * DF_TOPK_BLOCKS_IQ + blockIdx.x) * 16 + ok;
+            size_t dst = ((size_t)s * n_blocks + blockIdx.x) * 16 + ok;
             part_vals[dst] = bv;
             part_ids[dst]  = s_i[bw][s][bk];
             s_v[bw][s][bk] = -1e30f;
@@ -3092,6 +3093,7 @@ __global__ void __launch_bounds__(256) k_router_topk8_1bar_iq(
 
 // 8-Warp Parallel Prefix-Sum MoE Grouping + Optional 32-Token Work-Tile List (ZERO serial 256-loop!)
 // Eliminates both the 40x serial tid==0 stall at B=8 AND Zipf straggler tail at B=1024!
+template<int TILE_CAP = 64>
 __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     const int* __restrict__ topk_ids, // [B, 8]
     int B,
@@ -3101,11 +3103,12 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     int* __restrict__ n_active_out,   // [1]
     int* __restrict__ sorted_tok,     // [B * 8]
     int* __restrict__ sorted_slot,    // [B * 8]
-    int* __restrict__ tile_exp,       // optional [512] (nullable for B <= 64)
-    int* __restrict__ tile_start,     // optional [512]
-    int* __restrict__ tile_cnt,       // optional [512]
+    int* __restrict__ tile_exp,       // optional [1024] (nullable for B <= 64)
+    int* __restrict__ tile_start,     // optional [1024]
+    int* __restrict__ tile_cnt,       // optional [1024]
     int* __restrict__ n_tiles_out     // optional [1]
 ) {
+    constexpr int TILE_SHIFT = (TILE_CAP == 32) ? 5 : 6;
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     __shared__ int s_cnt[256];
     __shared__ int s_off[257];
@@ -3125,10 +3128,10 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     int c = s_cnt[tid];
     exp_counts[tid] = c;
 
-    // Warp-level exclusive prefix sum of c, is_active, and n_tiles=(c+63)/64 (64-token ping-pong work-tiles!)
+    // Warp-level exclusive prefix sum of c, is_active, and n_tiles=(c+TILE_CAP-1)/TILE_CAP
     int p_c = c;
     int p_a = (c > 0) ? 1 : 0;
-    int p_t = (c + 63) >> 6;
+    int p_t = (c + (TILE_CAP - 1)) >> TILE_SHIFT;
     #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
         int vc = __shfl_up_sync(0xFFFFFFFFu, p_c, off); if (lane >= off) p_c += vc;
@@ -3166,13 +3169,13 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
         int a_pos = s_act_off[wid] + (p_a - 1);
         active_exps[a_pos] = tid;
         if (tile_exp != nullptr) {
-            int nt = (c + 63) >> 6;
+            int nt = (c + (TILE_CAP - 1)) >> TILE_SHIFT;
             int t_base = s_wtiles[wid] + (p_t - nt);
             for (int k = 0; k < nt; ++k) {
-                int st = my_off + k * 64;
+                int st = my_off + k * TILE_CAP;
                 tile_exp[t_base + k]   = tid;
                 tile_start[t_base + k] = st;
-                tile_cnt[t_base + k]   = min(64, c - k * 64);
+                tile_cnt[t_base + k]   = min(TILE_CAP, c - k * TILE_CAP);
             }
         }
     }
@@ -3380,9 +3383,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
 
     __shared__ int   sW[32][65];
     __shared__ float sSc0[32][9];
-    __shared__ float sSc1[32][9];
+    __shared__ float sSc1[iq_is_dual_scale<GU_TYPE>() ? 32 : 1][9];
     __shared__ int   sXq[32][65];
     __shared__ float sXd[32][9];
+    (void)sSc1;
 
     int r0 = rt * 16 + gid, r1 = r0 + 8;
     int tb0 = bt_w * 16;
@@ -3570,9 +3574,10 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
 
     __shared__ int   sW[32][65];
     __shared__ float sSc0[32][9];
-    __shared__ float sSc1[32][9];
+    __shared__ float sSc1[iq_is_dual_scale<DN_TYPE>() ? 32 : 1][9];
     __shared__ int   sXq[32][65];
     __shared__ float sXd[32][9];
+    (void)sSc1;
     int r0 = rt * 16 + gid, r1 = r0 + 8;
     int tb0 = bt_w * 16;
     int m0 = min(32, m), m1 = max(0, m - 32);
