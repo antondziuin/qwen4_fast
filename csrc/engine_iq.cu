@@ -875,9 +875,10 @@ struct Qwen4IQEngine {
         CUBLAS_CHECK(cublasSetWorkspace(cublas_h, d_cublas_ws, 4ULL << 20));
         {
             double* d_rf = nullptr;
-            CUDA_CHECK(cudaMalloc(&d_rf, 32 * sizeof(double)));
-            k_init_qsa_rope_inv_freq<<<1, 32, 0, stream>>>(d_rf);
-            CUDA_CHECK(cudaMemcpyToSymbolAsync(c_qsa_rope_inv_freq, d_rf, 32 * sizeof(double), 0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMalloc(&d_rf, 96 * sizeof(double)));
+            k_init_qsa_rope_inv_freq<<<1, 64, 0, stream>>>(d_rf, d_rf + 32);
+            CUDA_CHECK(cudaMemcpyToSymbolAsync(c_qsa_rope_inv_freq, d_rf,      32 * sizeof(double), 0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyToSymbolAsync(c_df_rope_inv_freq,  d_rf + 32, 64 * sizeof(double), 0, cudaMemcpyDeviceToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             CUDA_CHECK(cudaFree(d_rf));
         }
@@ -2803,8 +2804,13 @@ struct Qwen4IQEngine {
             // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
             GMat kv_m = df_layers[l].qkv.slice_rows(2048, 512);
             matmul_iq(kv_m, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr, d_df_ctx_kv, n_tok, false);
-            k_df_store_ctx_kv<<<dim3(n_tok, 2), 128, 0, stream>>>(
-                d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+            if (qsa_rope_v2) {
+                k_df_store_ctx_kv<true><<<dim3(n_tok, 2), 128, 0, stream>>>(
+                    d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+            } else {
+                k_df_store_ctx_kv<false><<<dim3(n_tok, 2), 128, 0, stream>>>(
+                    d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+            }
         }
         if (pos_ptr == nullptr) df_ctx_len = base_pos_imm + n_tok;
     }
@@ -2830,8 +2836,13 @@ struct Qwen4IQEngine {
             matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
             if (df_attn_tc) {
                 // Phase 4C (Exp 4.5): BF16-TC Shared-KV Split-KV Attention + Fused Q8_1 (reuses idle Group-C scratch -> 0 VRAM!)
-                k_df_qk_norm_rope_v2<<<dim3(8, 18), 128, 0, stream>>>(
-                    d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                if (qsa_rope_v2) {
+                    k_df_qk_norm_rope_v2<true><<<dim3(8, 18), 128, 0, stream>>>(
+                        d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                } else {
+                    k_df_qk_norm_rope_v2<false><<<dim3(8, 18), 128, 0, stream>>>(
+                        d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                }
                 k_df_attn_splitkv_bf16tc_iq<<<dim3(2, 32), 128, 0, stream>>>(
                     d_q_rot, d_k_raw, d_df_qkv, d_df_k_cache[l], d_df_v_cache[l],
                     d_part_O, d_part_m, d_part_l, ctx_len_ptr, ctx_len_imm);

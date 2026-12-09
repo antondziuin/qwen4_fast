@@ -2454,13 +2454,40 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
 // 9. QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress
 //    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32)
 // ============================================================================
-// Phase 9 (Exp 9.3): Precomputed device-exact FP64 RoPE inv_freq table (eliminates 7.5M FP64 pow()+div/chunk on consumer GPUs!)
+// Phase 9 (Exp 9.3 + 9.4): Precomputed device-exact FP64 RoPE inv_freq tables (eliminates 7.5M QSA + 92K DF2 FP64 pow()+div!)
 __constant__ double c_qsa_rope_inv_freq[32];
+__constant__ double c_df_rope_inv_freq[64];
 
-__global__ void k_init_qsa_rope_inv_freq(double* out) {
+__global__ void k_init_qsa_rope_inv_freq(double* qsa_out, double* df_out) {
     int pair = threadIdx.x;
     if (pair < 32) {
-        out[pair] = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
+        qsa_out[pair] = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
+    }
+    if (pair < 64) {
+        df_out[pair] = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
+    }
+}
+
+template<bool FAST_ROPE>
+__device__ __forceinline__ float df_apply_rope_128(float* s_buf, int d, int rpos) {
+    if constexpr (FAST_ROPE) {
+        float out = 0.0f;
+        if (d < 64) {
+            double ang = (double)rpos * c_df_rope_inv_freq[d];
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float lo = s_buf[d], hi = s_buf[d + 64];
+            out = lo * cs - hi * sn;
+            s_buf[d + 64] = hi * cs + lo * sn;
+        }
+        __syncthreads();
+        return (d < 64) ? out : s_buf[d];
+    } else {
+        int pair = d & 63;
+        double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
+        double ang = (double)rpos * inv_freq;
+        float cs = (float)cos(ang), sn = (float)sin(ang);
+        return (d < 64) ? (s_buf[d] * cs - s_buf[d + 64] * sn)
+                        : (s_buf[d] * cs + s_buf[d - 64] * sn);
     }
 }
 
@@ -4794,6 +4821,7 @@ __global__ void __launch_bounds__(128) k_df_attn_q8(
 
 // Store DFlash2 context K (normed+RoPEd) and V into ctx_k/ctx_v [pos, 2, 128]
 // Grid: (B, 2), Block: (128)
+template<bool FAST_ROPE = false>
 __global__ void __launch_bounds__(128) k_df_store_ctx_kv(
     const __nv_bfloat16* __restrict__ kv_raw, // [B, 512] (0..255 = K, 256..511 = V)
     const __nv_bfloat16* __restrict__ kn_w,   // [128]
@@ -4815,12 +4843,7 @@ __global__ void __launch_bounds__(128) k_df_store_ctx_kv(
     __shared__ float s_buf[128];
     s_buf[d] = kn;
     __syncthreads();
-    int pair = d & 63;
-    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
-    double ang = (double)pos * inv_freq;
-    float c = (float)cos(ang), sn = (float)sin(ang);
-    float k_rot = (d < 64) ? (s_buf[d] * c - s_buf[d + 64] * sn)
-                           : (s_buf[d] * c + s_buf[d - 64] * sn);
+    float k_rot = df_apply_rope_128<FAST_ROPE>(s_buf, d, pos);
 
     int slot = pos & (DF_SLIDING_WIN - 1);
     ctx_k[((size_t)slot * 2 + kh) * 128 + d] = __float2bfloat16(k_rot);

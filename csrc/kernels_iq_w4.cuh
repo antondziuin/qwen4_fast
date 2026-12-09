@@ -4513,6 +4513,7 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
 // ============================================================================
 
 // Step 1: Norm + double-precision RoPE for DFlash2 Q[8, 16, 128] and K[8, 2, 128] (144 blocks, <4 us)
+template<bool FAST_ROPE = false>
 __global__ void __launch_bounds__(128) k_df_qk_norm_rope_v2(
     const __nv_bfloat16* __restrict__ qkv,  // [8, 2560] (2048 Q | 256 K | 256 V)
     const __nv_bfloat16* __restrict__ qn_w, // [128]
@@ -4544,12 +4545,7 @@ __global__ void __launch_bounds__(128) k_df_qk_norm_rope_v2(
     s_x[d] = __bfloat162float(__float2bfloat16(v * sm[0] * __bfloat162float(nw[d])));
     __syncthreads();
 
-    int pair = d & 63;
-    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
-    double ang = (double)pos * inv_freq;
-    float cs = (float)cos(ang), sn = (float)sin(ang);
-    float rot = (d < 64) ? (s_x[d] * cs - s_x[d + 64] * sn)
-                         : (s_x[d] * cs + s_x[d - 64] * sn);
+    float rot = df_apply_rope_128<FAST_ROPE>(s_x, d, pos);
     constexpr float SCALE = 0.08838834764831845f;
     if (is_k) {
         k_rot_out[((size_t)b * 2 + head) * 128 + d] = __float2bfloat16(rot);
