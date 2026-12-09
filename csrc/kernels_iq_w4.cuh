@@ -554,7 +554,7 @@ __device__ __forceinline__ void mma_packed_tile_compute_bt1(
 }
 
 // 4 warps = 64 rows/block (best for K == 256 -> hc_up 4.75x faster! Grid.y supports arbitrary B = 1..128!)
-template<int GTYPE, int BT, bool OUT_F32 = false>
+template<int GTYPE, int BT, bool OUT_F32 = false, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -578,8 +578,25 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    for (int blk = 0; blk < n_blks; ++blk) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        if (n_blks > 0) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            for (int blk = 0; blk + 1 < n_blks; ++blk) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 1) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, n_blks - 1, loc_B, gid, gth, acc);
+        }
+    } else {
+        for (int blk = 0; blk < n_blks; ++blk) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     int r0 = row0 + gid, r1 = r0 + 8;
@@ -603,10 +620,10 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     }
 }
 
-// Exp 2.3: Fused HC Up ([8192, 256] s8tc_packed) + 4-Stream Mix Finalize + inline Q8_1 [B, 64]
+// Exp 2.3 + Exp 7.1: Fused HC Up ([8192, 256] s8tc_packed) + 4-Stream Mix Finalize + inline Q8_1 [B, 64]
 // Eliminates d_hc_up[B, 8192] global R/W and 80 launches of k_hc_mix_finalize_q8!
 // Grid: (64 /*2048/32*/, ceil(B / (BT*8))), Block: (256 = 8 warps = 4 streams x 2 tiles of 16 dims)
-template<int GTYPE, int BT>
+template<int GTYPE, int BT, bool PREFETCH = false>
 __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     const uint8_t* __restrict__ W_tiles,      // [512, 8] tiles of GTYPE
     const block_q8_1* __restrict__ X_q8,      // [B, 8] (K=256)
@@ -627,10 +644,11 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     int tile_idx = s * 128 + blk32 * 2 + sub;
 
     __shared__ block_q8_1 s_x[BT * 8][8];
-    int total_x = loc_B * 8;
-    for (int i = threadIdx.x; i < total_x; i += 256) {
-        int lt = i >> 3, kb = i & 7;
-        s_x[lt][kb] = X_q8[(size_t)(b_off + lt) * 8 + kb];
+    {
+        const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(X_q8 + (size_t)b_off * 8);
+        uint32_t* sx_u32      = reinterpret_cast<uint32_t*>(&s_x[0][0]);
+        int n_u32 = loc_B * 8 * (int)(sizeof(block_q8_1) / sizeof(uint32_t));
+        for (int i = threadIdx.x; i < n_u32; i += 256) sx_u32[i] = x_u32[i];
     }
     __syncthreads();
 
@@ -641,9 +659,25 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    #pragma unroll
-    for (int blk = 0; blk < 8; ++blk) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, &s_x[0][0], 8, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        uint32_t a0, a1, a2, a3;
+        float dw0, dm0, dw1, dm1;
+        unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+        #pragma unroll
+        for (int blk = 0; blk < 7; ++blk) {
+            uint32_t na0, na1, na2, na3;
+            float ndw0, ndm0, ndw1, ndm1;
+            unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 1) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, &s_x[0][0], 8, blk, loc_B, gid, gth, acc);
+            a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+            dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+        }
+        mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, &s_x[0][0], 8, 7, loc_B, gid, gth, acc);
+    } else {
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, &s_x[0][0], 8, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     // Store BF16 up outputs in SMEM (2.1 KB, half SMEM!) so warp `wid` reads `normed` with
@@ -2555,7 +2589,7 @@ __global__ void __launch_bounds__(256) k_bf16_mmv_1row_256(
 
 // Native BF16 Tensor Core GEMV for B <= 64 (attn.k/v/idx_qk, DF2 aconv/mconv_proj, output_hc!)
 // Grid: (ceil(N/16), ceil(B/8)), Block: (128 = 4-warp split-K) -> 100% 0-diff across B=1..64!
-template<bool OUT_F32 = false>
+template<bool OUT_F32 = false, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
     const __nv_bfloat16* __restrict__ W,
     const __nv_bfloat16* __restrict__ X,
@@ -2576,15 +2610,40 @@ __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
     const __nv_bfloat16* xp  = (gid < loc_B) ? (X + (size_t)(b0 + gid) * K) : nullptr;
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int k = wid * 16; k < K; k += 64) {
-        int c0 = k + gth * 2, c1 = c0 + 8;
-        uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
-        uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
-        uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
-        uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
-        uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
-        uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
-        mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+    if constexpr (PREFETCH) {
+        int k = wid * 16;
+        if (k < K) {
+            int c0 = k + gth * 2, c1 = c0 + 8;
+            uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
+            uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
+            uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
+            uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
+            uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
+            uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
+            for (; k + 64 < K; k += 64) {
+                int nc0 = (k + 64) + gth * 2, nc1 = nc0 + 8;
+                uint32_t na0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + nc0) : 0u;
+                uint32_t na1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + nc0) : 0u;
+                uint32_t na2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + nc1) : 0u;
+                uint32_t na3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + nc1) : 0u;
+                uint32_t nbx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + nc0) : 0u;
+                uint32_t nbx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + nc1) : 0u;
+                mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3; bx0 = nbx0; bx1 = nbx1;
+            }
+            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+        }
+    } else {
+        for (int k = wid * 16; k < K; k += 64) {
+            int c0 = k + gth * 2, c1 = c0 + 8;
+            uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
+            uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
+            uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
+            uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
+            uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
+            uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
+            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+        }
     }
     __shared__ float sm[4][16][8];
     int t0 = 2 * gth, t1 = t0 + 1;

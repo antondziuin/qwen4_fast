@@ -613,8 +613,13 @@ struct Qwen4IQEngine {
             } else if ((W.K & 15) == 0) {
                 // Native BF16 Tensor Core GEMV (100% 0-diff across B=1..128!)
                 dim3 g((W.N + 15) / 16, (B + 7) / 8);
-                if (out_f32) k_bf16_tc_16r_sk4<true> <<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
-                else         k_bf16_tc_16r_sk4<false><<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                if (s8tc_pf) {
+                    if (out_f32) k_bf16_tc_16r_sk4<true,  true> <<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                    else         k_bf16_tc_16r_sk4<false, true> <<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                } else {
+                    if (out_f32) k_bf16_tc_16r_sk4<true,  false><<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                    else         k_bf16_tc_16r_sk4<false, false><<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
+                }
                 return;
             } else if (B == 1) {
                 dim3 g((W.N + 3) / 4, 1);
@@ -650,8 +655,13 @@ struct Qwen4IQEngine {
                 #define CALL_S8P(GT) do { \
                     if (W.K == 256) { \
                         int g = (n_tiles + 3) / 4; \
-                        if (out_f32) k_s8tc_packed_64r<GT, BT, true>     <<<dim3(g, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
-                        else         k_s8tc_packed_64r<GT, BT, false>    <<<dim3(g, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                        if (s8tc_pf && BT == 1) { \
+                            if (out_f32) k_s8tc_packed_64r<GT, BT, true,  true> <<<dim3(g, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                            else         k_s8tc_packed_64r<GT, BT, false, true> <<<dim3(g, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                        } else { \
+                            if (out_f32) k_s8tc_packed_64r<GT, BT, true,  false><<<dim3(g, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                            else         k_s8tc_packed_64r<GT, BT, false, false><<<dim3(g, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                        } \
                     } else if (W.N <= 512 && W.K >= 4096) { \
                         if (out_f32) k_s8tc_packed_16r_sk8<GT, BT, true> <<<dim3(n_tiles, gy), 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
                         else         k_s8tc_packed_16r_sk8<GT, BT, false><<<dim3(n_tiles, gy), 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
@@ -1779,18 +1789,44 @@ struct Qwen4IQEngine {
             S_SHARED, S_MOE_ROUTE, S_MOE_GU, S_MOE_DOWN,
             S_OUT_HC, S_LM_HEAD, S_COUNT
         };
+        static constexpr int MAX_REC = 640;
         double ms[S_COUNT]{};
-        cudaEvent_t e0 = nullptr, e1 = nullptr;
-        void init() { CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1)); reset(); }
-        void destroy() { if (e0) cudaEventDestroy(e0); if (e1) cudaEventDestroy(e1); e0 = e1 = nullptr; }
-        void reset() { for (int i = 0; i < S_COUNT; ++i) ms[i] = 0.0; }
-        void tic(cudaStream_t s) { CUDA_CHECK(cudaEventRecord(e0, s)); }
+        cudaEvent_t ev_s[MAX_REC]{};
+        cudaEvent_t ev_e[MAX_REC]{};
+        int rec_st[MAX_REC]{};
+        int n_rec = 0;
+        void init() {
+            for (int i = 0; i < MAX_REC; ++i) {
+                CUDA_CHECK(cudaEventCreate(&ev_s[i]));
+                CUDA_CHECK(cudaEventCreate(&ev_e[i]));
+            }
+            reset();
+        }
+        void destroy() {
+            for (int i = 0; i < MAX_REC; ++i) {
+                if (ev_s[i]) { cudaEventDestroy(ev_s[i]); ev_s[i] = nullptr; }
+                if (ev_e[i]) { cudaEventDestroy(ev_e[i]); ev_e[i] = nullptr; }
+            }
+        }
+        void reset() { for (int i = 0; i < S_COUNT; ++i) ms[i] = 0.0; n_rec = 0; }
+        void tic(cudaStream_t s) {
+            if (n_rec < MAX_REC) CUDA_CHECK(cudaEventRecord(ev_s[n_rec], s));
+        }
         void toc(int st, cudaStream_t s) {
-            CUDA_CHECK(cudaEventRecord(e1, s));
-            CUDA_CHECK(cudaEventSynchronize(e1));
-            float d = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&d, e0, e1));
-            ms[st] += d;
+            if (n_rec < MAX_REC) {
+                CUDA_CHECK(cudaEventRecord(ev_e[n_rec], s));
+                rec_st[n_rec] = st;
+                n_rec++;
+            }
+        }
+        void flush(cudaStream_t s) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            for (int i = 0; i < n_rec; ++i) {
+                float d = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&d, ev_s[i], ev_e[i]));
+                ms[rec_st[i]] += d;
+            }
+            n_rec = 0;
         }
     };
     StageProfiler* prof_ptr = nullptr;
@@ -1858,9 +1894,15 @@ struct Qwen4IQEngine {
                 auto launch_fuse = [&](auto bt_tag) {
                     constexpr int BT = decltype(bt_tag)::value;
                     int gy = (B + BT * 8 - 1) / (BT * 8);
-                    #define CALL_HC_FUSE(GT) k_hc_up_mix_q8_fused<GT, BT><<<dim3(64, gy), 256, 0, stream>>>(W.ptr, d_q8_256, d_normed, d_mixed, out_q8, B)
-                    DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_FUSE);
-                    #undef CALL_HC_FUSE
+                    if (s8tc_pf && BT == 1) {
+                        #define CALL_HC_FUSE_PF(GT) k_hc_up_mix_q8_fused<GT, BT, true><<<dim3(64, gy), 256, 0, stream>>>(W.ptr, d_q8_256, d_normed, d_mixed, out_q8, B)
+                        DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_FUSE_PF);
+                        #undef CALL_HC_FUSE_PF
+                    } else {
+                        #define CALL_HC_FUSE(GT) k_hc_up_mix_q8_fused<GT, BT, false><<<dim3(64, gy), 256, 0, stream>>>(W.ptr, d_q8_256, d_normed, d_mixed, out_q8, B)
+                        DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_FUSE);
+                        #undef CALL_HC_FUSE
+                    }
                 };
                 if      (B <= 8)  launch_fuse(std::integral_constant<int, 1>{});
                 else if (B <= 16) launch_fuse(std::integral_constant<int, 2>{});
@@ -2538,6 +2580,7 @@ struct Qwen4IQEngine {
             sp.reset();
             for (int i = 0; i < iters; ++i) {
                 forward_target_body<true>(B, is_verify, sp_b, pp, pi, true);
+                sp.flush(stream);
             }
             double sum = 0.0;
             for (int s = 0; s < StageProfiler::S_COUNT; ++s) sum += sp.ms[s] / iters;
