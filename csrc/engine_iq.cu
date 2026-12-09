@@ -334,6 +334,7 @@ struct Qwen4IQEngine {
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
     bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + 256B anti-aliased scores_stride
     bool  qsa_kv_v2           = true; // Phase 9 (Exp 9.2): dim3(2, B) L2-coupled KV heads + PRMT/HMUL2 fast int8->half2 KV dequant in QSA prefill
+    bool  qsa_rope_v2         = true; // Phase 9 (Exp 9.3): precomputed FP64 RoPE inv_freq + 1-warp sincos + QSA QKV half->bf16 fusion (-40 launches)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -872,6 +873,14 @@ struct Qwen4IQEngine {
         CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
         CUDA_CHECK(cudaMalloc(&d_cublas_ws, 4ULL << 20));
         CUBLAS_CHECK(cublasSetWorkspace(cublas_h, d_cublas_ws, 4ULL << 20));
+        {
+            double* d_rf = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_rf, 32 * sizeof(double)));
+            k_init_qsa_rope_inv_freq<<<1, 32, 0, stream>>>(d_rf);
+            CUDA_CHECK(cudaMemcpyToSymbolAsync(c_qsa_rope_inv_freq, d_rf, 32 * sizeof(double), 0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(d_rf));
+        }
         cvec_scale_mult = cvec_scale;
 
         cudaDeviceProp prop{};
@@ -2112,6 +2121,7 @@ struct Qwen4IQEngine {
                 int qi = qsa_idx++;
                 bool do_qsa_ov = (!DO_PROF && proj_overlap && exact_path);
                 prof_tic();
+                bool qsa_in_half = false;
                 if (do_qsa_ov) {
                     CUDA_CHECK(cudaEventRecord(ev_aux_fork, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_aux_fork, 0));
@@ -2123,38 +2133,48 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
                 } else {
                     bool qsa_reuse = (!exact_path && lw.attn_q.is_s8tc);
-                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path, nullptr, qsa_reuse);
-                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path, nullptr, qsa_reuse);
-                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, nullptr, qsa_reuse);
+                    bool can_qsa_h = (!exact_path && qsa_rope_v2 && pf_half_fuse &&
+                                      lw.attn_q.is_s8tc && lw.attn_k.is_s8tc && lw.attn_v.is_s8tc && lw.attn_idx_qk.is_s8tc);
+                    bool hq = matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, exact_path, nullptr, false,     can_qsa_h);
+                    bool hk = matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, exact_path, nullptr, qsa_reuse, can_qsa_h);
+                    bool hv = matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, exact_path, nullptr, qsa_reuse, can_qsa_h);
+                    bool hi = matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, nullptr, qsa_reuse, can_qsa_h);
+                    qsa_in_half = (hq && hk && hv && hi);
                 }
                 prof_toc(StageProfiler::S_QSA_PROJ);
                 prof_tic();
 
-                if (dynamic_ctx) {
-                    k_qsa_qkv_rope_store_kv_paged_iq<<<dim3(B, 25), 256, 0, stream>>>(
-                        d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
-                        lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
-                        d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
-                        kv_mgr.kv_page_ptrs(qi), kv_mgr.idx_page_ptrs(qi),
-                        is_verify ? d_idx_raw_save[qi] : nullptr,
-                        pos_ptr, pos_imm, kv_mode, tree_arg,
-                        tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
-                } else {
-                    k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
-                        d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
-                        lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
-                        d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
-                        d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
-                        d_idx_k_grp[qi], d_idx_k_sc[qi],
-                        is_verify ? d_idx_raw_save[qi] : nullptr,
-                        pos_ptr, pos_imm, kv_mode, tree_arg,
-                        tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
-                }
-                if (!is_verify) {
-                    k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
-                        d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
-                }
+                auto launch_qsa_store = [&](auto half_tag, auto rope_tag) {
+                    constexpr bool IH = decltype(half_tag)::value;
+                    constexpr bool FR = decltype(rope_tag)::value;
+                    if (dynamic_ctx) {
+                        k_qsa_qkv_rope_store_kv_paged_iq<IH, FR><<<dim3(B, 25), 256, 0, stream>>>(
+                            d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
+                            lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
+                            d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+                            kv_mgr.kv_page_ptrs(qi), kv_mgr.idx_page_ptrs(qi),
+                            is_verify ? d_idx_raw_save[qi] : nullptr,
+                            pos_ptr, pos_imm, kv_mode, tree_arg,
+                            tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
+                    } else {
+                        k_qsa_qkv_rope_store_kv_iq<IH, FR><<<dim3(B, 25), 256, 0, stream>>>(
+                            d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
+                            lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
+                            d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+                            d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                            d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            is_verify ? d_idx_raw_save[qi] : nullptr,
+                            pos_ptr, pos_imm, kv_mode, tree_arg,
+                            tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
+                    }
+                    if (!is_verify) {
+                        k_qsa_idx_tail_commit<IH><<<1, 128, 0, stream>>>(
+                            d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
+                    }
+                };
+                if      (qsa_in_half && qsa_rope_v2) launch_qsa_store(std::true_type{},  std::true_type{});
+                else if (qsa_rope_v2)                launch_qsa_store(std::false_type{}, std::true_type{});
+                else                                 launch_qsa_store(std::false_type{}, std::false_type{});
 
                 // Native QSA Top-512 Groups Sparse Selection when use_sparse (else exact dense!)
                 const int* topk_arg = nullptr;
@@ -3553,6 +3573,7 @@ int main(int argc, char** argv) {
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
     bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + 256B anti-aliased scores_stride
     bool  qsa_kv_v2           = true; // Phase 9 (Exp 9.2): dim3(2, B) L2-coupled KV heads + PRMT/HMUL2 fast int8->half2 KV dequant in QSA prefill
+    bool  qsa_rope_v2         = true; // Phase 9 (Exp 9.3): precomputed FP64 RoPE inv_freq + 1-warp sincos + QSA QKV half->bf16 fusion (-40 launches)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3623,6 +3644,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-idx-batch64")    idx_batch64   = false;
         else if (a == "--no-qsa-idx-v2")     qsa_idx_v2    = false;
         else if (a == "--no-qsa-kv-v2")      qsa_kv_v2     = false;
+        else if (a == "--no-qsa-rope-v2")    qsa_rope_v2   = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3685,6 +3707,7 @@ int main(int argc, char** argv) {
     eng.idx_batch64     = idx_batch64;
     eng.qsa_idx_v2      = qsa_idx_v2;
     eng.qsa_kv_v2       = qsa_kv_v2;
+    eng.qsa_rope_v2     = qsa_rope_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
