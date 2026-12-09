@@ -2454,6 +2454,80 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
 // 9. QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress
 //    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32)
 // ============================================================================
+// Phase 9 (Exp 9.3 + 9.4): Precomputed device-exact FP64 RoPE inv_freq tables (eliminates 7.5M QSA + 92K DF2 FP64 pow()+div!)
+__constant__ double c_qsa_rope_inv_freq[32];
+__constant__ double c_df_rope_inv_freq[64];
+
+__global__ void k_init_qsa_rope_inv_freq(double* qsa_out, double* df_out) {
+    int pair = threadIdx.x;
+    if (pair < 32) {
+        qsa_out[pair] = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
+    }
+    if (pair < 64) {
+        df_out[pair] = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
+    }
+}
+
+template<bool FAST_ROPE>
+__device__ __forceinline__ float df_apply_rope_128(float* s_buf, int d, int rpos) {
+    if constexpr (FAST_ROPE) {
+        float out = 0.0f;
+        if (d < 64) {
+            double ang = (double)rpos * c_df_rope_inv_freq[d];
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float lo = s_buf[d], hi = s_buf[d + 64];
+            out = lo * cs - hi * sn;
+            s_buf[d + 64] = hi * cs + lo * sn;
+        }
+        __syncthreads();
+        return (d < 64) ? out : s_buf[d];
+    } else {
+        int pair = d & 63;
+        double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
+        double ang = (double)rpos * inv_freq;
+        float cs = (float)cos(ang), sn = (float)sin(ang);
+        return (d < 64) ? (s_buf[d] * cs - s_buf[d + 64] * sn)
+                        : (s_buf[d] * cs + s_buf[d - 64] * sn);
+    }
+}
+
+template<bool IN_IS_HALF>
+__device__ __forceinline__ __nv_bfloat16 qsa_load_bf16(const __nv_bfloat16* p, size_t idx) {
+    if constexpr (IN_IS_HALF) return __float2bfloat16(__half2float(reinterpret_cast<const half*>(p)[idx]));
+    else                      return p[idx];
+}
+
+template<bool IN_IS_HALF>
+__device__ __forceinline__ float qsa_load_f32(const __nv_bfloat16* p, size_t idx) {
+    return __bfloat162float(qsa_load_bf16<IN_IS_HALF>(p, idx));
+}
+
+template<bool FAST_ROPE>
+__device__ __forceinline__ float qsa_apply_rope_64(float x, float* s_buf, int d, int rpos) {
+    if constexpr (FAST_ROPE) {
+        if (d < 32) {
+            double ang = (double)rpos * c_qsa_rope_inv_freq[d];
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float lo = s_buf[d], hi = s_buf[d + 32];
+            x = lo * cs - hi * sn;
+            s_buf[d + 32] = hi * cs + lo * sn;
+        }
+        __syncthreads();
+        if (d >= 32 && d < ATTN_ROPE_DIM) x = s_buf[d];
+        return x;
+    } else {
+        if (d < ATTN_ROPE_DIM) {
+            int pair = d & 31;
+            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
+            double ang = (double)rpos * inv_freq;
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
+        }
+        return x;
+    }
+}
+
+template<bool IN_IS_HALF = false, bool FAST_ROPE = false>
 __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const __nv_bfloat16* __restrict__ q_raw,     // [B, 8192]
     const __nv_bfloat16* __restrict__ k_raw,     // [B, 512]
@@ -2488,9 +2562,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     int rope_pos = base_pos + ((tree != nullptr && tree->is_tree) ? (int)tree->depth[b] : b);
 
     if (y < 16) {
-        const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
-        float qv = __bfloat162float(qp[d]);
-        gate_out[((size_t)b * 16 + y) * 256 + d] = qp[256 + d];
+        size_t q_off = ((size_t)b * 16 + y) * 512;
+        float qv = qsa_load_f32<IN_IS_HALF>(q_raw, q_off + d);
+        gate_out[((size_t)b * 16 + y) * 256 + d] = qsa_load_bf16<IN_IS_HALF>(q_raw, q_off + 256 + d);
 
         float sq = warp_reduce_sum(qv * qv);
         __shared__ float sm[8];
@@ -2506,17 +2580,11 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         __shared__ float s_buf[256];
         s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)rope_pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, rope_pos);
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
     } else if (y < 18) {
         int kh = y - 16;
-        float kv = __bfloat162float(k_raw[((size_t)b * 2 + kh) * 256 + d]);
+        float kv = qsa_load_f32<IN_IS_HALF>(k_raw, ((size_t)b * 2 + kh) * 256 + d);
         float sq = warp_reduce_sum(kv * kv);
         __shared__ float sm[8];
         if ((d & 31) == 0) sm[d >> 5] = sq;
@@ -2531,13 +2599,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         __shared__ float s_buf[256];
         s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)rope_pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, rope_pos);
         size_t base_k = (size_t)pos * 2 + kh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(k_cache)[base_k * 256 + d] = __float2bfloat16(x);
@@ -2560,7 +2622,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         }
     } else if (y < 20) {
         int vh = y - 18;
-        float x = __bfloat162float(v_raw[((size_t)b * 2 + vh) * 256 + d]);
+        float x = qsa_load_f32<IN_IS_HALF>(v_raw, ((size_t)b * 2 + vh) * 256 + d);
         size_t base_v = (size_t)pos * 2 + vh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(v_cache)[base_v * 256 + d] = __float2bfloat16(x);
@@ -2586,7 +2648,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         int ih = y - 20;
         __shared__ float sm[4];
         __shared__ float s_buf[128];
-        float v = (d < 128) ? __bfloat162float(idx_qk[(size_t)b * 640 + ih * 128 + d]) : 0.0f;
+        float v = (d < 128) ? qsa_load_f32<IN_IS_HALF>(idx_qk, (size_t)b * 640 + ih * 128 + d) : 0.0f;
         float sq = warp_reduce_sum(v * v);
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = sq;
         __syncthreads();
@@ -2599,13 +2661,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         float x = (d < 128) ? __bfloat162float(__float2bfloat16(v * sm[0] * idx_qn_w[d])) : 0.0f;
         if (d < 128) s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)rope_pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, rope_pos);
         float wm = warp_reduce_max(fabsf(x));
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
         __syncthreads();
@@ -2619,7 +2675,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     } else if (y == 24) {
         // Exact Qwen4 Group-4 K_idx compression (mean of 4 tokens -> BF16 -> RMSNorm -> RoPE(pos0) -> INT8!)
         if (d < 128) {
-            __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];
+            __nv_bfloat16 k_cur = qsa_load_bf16<IN_IS_HALF>(idx_qk, (size_t)b * 640 + 512 + d);
             if (idx_k_raw_saved != nullptr) idx_k_raw_saved[(size_t)b * 128 + d] = k_cur;
         }
         bool is_tree = (tree != nullptr && tree->is_tree != 0);
@@ -2637,7 +2693,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 int p = pos0 + j;
                 int src_slot = (p < base_pos) ? 0 : (is_tree ? (int)tree->path_node[b][p - base_pos] : (p - base_pos));
                 __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
-                                                  : idx_qk[(size_t)src_slot * 640 + 512 + d];
+                                                  : qsa_load_bf16<IN_IS_HALF>(idx_qk, (size_t)src_slot * 640 + 512 + d);
                 sum += __bfloat162float(kv);
             }
             km = __bfloat162float(__float2bfloat16(sum * 0.25f));
@@ -2654,13 +2710,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         float x = (d < 128) ? __bfloat162float(__float2bfloat16(km * sm[0] * idx_kn_w[d])) : 0.0f;
         if (d < 128) s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos0 * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, pos0);
         float wm = warp_reduce_max(fabsf(x));
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
         __syncthreads();
@@ -2681,6 +2731,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
 }
 
 // Paged QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress (0-diff with flat!)
+template<bool IN_IS_HALF = false, bool FAST_ROPE = false>
 __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
     const __nv_bfloat16* __restrict__ q_raw,     // [B, 8192]
     const __nv_bfloat16* __restrict__ k_raw,     // [B, 512]
@@ -2711,9 +2762,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
     int rope_pos = base_pos + ((tree != nullptr && tree->is_tree) ? (int)tree->depth[b] : b);
 
     if (y < 16) {
-        const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
-        float qv = __bfloat162float(qp[d]);
-        gate_out[((size_t)b * 16 + y) * 256 + d] = qp[256 + d];
+        size_t q_off = ((size_t)b * 16 + y) * 512;
+        float qv = qsa_load_f32<IN_IS_HALF>(q_raw, q_off + d);
+        gate_out[((size_t)b * 16 + y) * 256 + d] = qsa_load_bf16<IN_IS_HALF>(q_raw, q_off + 256 + d);
 
         float sq = warp_reduce_sum(qv * qv);
         __shared__ float sm[8];
@@ -2729,17 +2780,11 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         __shared__ float s_buf[256];
         s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)rope_pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, rope_pos);
         q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
     } else if (y < 18) {
         int kh = y - 16;
-        float kv = __bfloat162float(k_raw[((size_t)b * 2 + kh) * 256 + d]);
+        float kv = qsa_load_f32<IN_IS_HALF>(k_raw, ((size_t)b * 2 + kh) * 256 + d);
         float sq = warp_reduce_sum(kv * kv);
         __shared__ float sm[8];
         if ((d & 31) == 0) sm[d >> 5] = sq;
@@ -2754,13 +2799,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         __shared__ float s_buf[256];
         s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)rope_pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, rope_pos);
         const auto lay = get_kv_page_layout(kv_mode);
         uint8_t* pg = kv_page_ptrs[pos >> KV_PAGE_SHIFT];
         int loc = pos & KV_PAGE_MASK;
@@ -2786,7 +2825,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         }
     } else if (y < 20) {
         int vh = y - 18;
-        float x = __bfloat162float(v_raw[((size_t)b * 2 + vh) * 256 + d]);
+        float x = qsa_load_f32<IN_IS_HALF>(v_raw, ((size_t)b * 2 + vh) * 256 + d);
         const auto lay = get_kv_page_layout(kv_mode);
         uint8_t* pg = kv_page_ptrs[pos >> KV_PAGE_SHIFT];
         int loc = pos & KV_PAGE_MASK;
@@ -2814,7 +2853,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         int ih = y - 20;
         __shared__ float sm[4];
         __shared__ float s_buf[128];
-        float v = (d < 128) ? __bfloat162float(idx_qk[(size_t)b * 640 + ih * 128 + d]) : 0.0f;
+        float v = (d < 128) ? qsa_load_f32<IN_IS_HALF>(idx_qk, (size_t)b * 640 + ih * 128 + d) : 0.0f;
         float sq = warp_reduce_sum(v * v);
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = sq;
         __syncthreads();
@@ -2827,13 +2866,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         float x = (d < 128) ? __bfloat162float(__float2bfloat16(v * sm[0] * idx_qn_w[d])) : 0.0f;
         if (d < 128) s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)rope_pos * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, rope_pos);
         float wm = warp_reduce_max(fabsf(x));
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
         __syncthreads();
@@ -2846,7 +2879,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         }
     } else if (y == 24) {
         if (d < 128) {
-            __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];
+            __nv_bfloat16 k_cur = qsa_load_bf16<IN_IS_HALF>(idx_qk, (size_t)b * 640 + 512 + d);
             if (idx_k_raw_saved != nullptr) idx_k_raw_saved[(size_t)b * 128 + d] = k_cur;
         }
         bool is_tree = (tree != nullptr && tree->is_tree != 0);
@@ -2864,7 +2897,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
                 int p = pos0 + j;
                 int src_slot = (p < base_pos) ? 0 : (is_tree ? (int)tree->path_node[b][p - base_pos] : (p - base_pos));
                 __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
-                                                  : idx_qk[(size_t)src_slot * 640 + 512 + d];
+                                                  : qsa_load_bf16<IN_IS_HALF>(idx_qk, (size_t)src_slot * 640 + 512 + d);
                 sum += __bfloat162float(kv);
             }
             km = __bfloat162float(__float2bfloat16(sum * 0.25f));
@@ -2881,13 +2914,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
         float x = (d < 128) ? __bfloat162float(__float2bfloat16(km * sm[0] * idx_kn_w[d])) : 0.0f;
         if (d < 128) s_buf[d] = x;
         __syncthreads();
-        if (d < ATTN_ROPE_DIM) {
-            int pair = d & 31;
-            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / (double)ATTN_ROPE_DIM);
-            double ang = (double)pos0 * inv_freq;
-            float cs = (float)cos(ang), sn = (float)sin(ang);
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
-        }
+        x = qsa_apply_rope_64<FAST_ROPE>(x, s_buf, d, pos0);
         float wm = warp_reduce_max(fabsf(x));
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
         __syncthreads();
@@ -3047,6 +3074,7 @@ __global__ void __launch_bounds__(256) k_qsa_tree_compact_commit(
 
 // Update idx_tail[0..2, 128] after committing `commit_n` tokens starting at `base_pos`!
 // Grid: (1), Block: (128)
+template<bool IN_IS_HALF = false>
 __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
     __nv_bfloat16* __restrict__ idx_tail,       // [3, 128]
     const __nv_bfloat16* __restrict__ idx_raw,  // [B, 128] (or idx_qk with stride 640!)
@@ -3064,7 +3092,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
         int p = tail_start + j;
         if (j < tail_len) {
             if (p < base_pos) tmp[j] = idx_tail[(size_t)j * 128 + d];
-            else tmp[j] = idx_raw[(size_t)(p - base_pos) * raw_stride + raw_off + d];
+            else tmp[j] = qsa_load_bf16<IN_IS_HALF>(idx_raw, (size_t)(p - base_pos) * raw_stride + raw_off + d);
         } else {
             tmp[j] = __float2bfloat16(0.0f);
         }
@@ -4793,6 +4821,7 @@ __global__ void __launch_bounds__(128) k_df_attn_q8(
 
 // Store DFlash2 context K (normed+RoPEd) and V into ctx_k/ctx_v [pos, 2, 128]
 // Grid: (B, 2), Block: (128)
+template<bool FAST_ROPE = false>
 __global__ void __launch_bounds__(128) k_df_store_ctx_kv(
     const __nv_bfloat16* __restrict__ kv_raw, // [B, 512] (0..255 = K, 256..511 = V)
     const __nv_bfloat16* __restrict__ kn_w,   // [128]
@@ -4814,12 +4843,7 @@ __global__ void __launch_bounds__(128) k_df_store_ctx_kv(
     __shared__ float s_buf[128];
     s_buf[d] = kn;
     __syncthreads();
-    int pair = d & 63;
-    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair) / 128.0);
-    double ang = (double)pos * inv_freq;
-    float c = (float)cos(ang), sn = (float)sin(ang);
-    float k_rot = (d < 64) ? (s_buf[d] * c - s_buf[d + 64] * sn)
-                           : (s_buf[d] * c + s_buf[d - 64] * sn);
+    float k_rot = df_apply_rope_128<FAST_ROPE>(s_buf, d, pos);
 
     int slot = pos & (DF_SLIDING_WIN - 1);
     ctx_k[((size_t)slot * 2 + kh) * 128 + d] = __float2bfloat16(k_rot);

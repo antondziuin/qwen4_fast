@@ -332,6 +332,9 @@ struct Qwen4IQEngine {
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
+    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + 256B anti-aliased scores_stride
+    bool  qsa_kv_v2           = true; // Phase 9 (Exp 9.2): dim3(2, B) L2-coupled KV heads + PRMT/HMUL2 fast int8->half2 KV dequant in QSA prefill
+    bool  qsa_rope_v2         = true; // Phase 9 (Exp 9.3): precomputed FP64 RoPE inv_freq + 1-warp sincos + QSA QKV half->bf16 fusion (-40 launches)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -339,6 +342,7 @@ struct Qwen4IQEngine {
     int max_seq = 65536;
     int max_groups = 16384;
     int scores_cap_groups = 16384;
+    int scores_stride     = 16384; // Exp 9.1c: +64 float (256B) anti-alias pad breaks power-of-2 L2/DRAM set conflicts!
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
     int sm_count = 82;
@@ -412,8 +416,9 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (d_qsa_scores) CUDA_CHECK(cudaFree(d_qsa_scores));
         scores_cap_groups = new_cap;
+        scores_stride     = qsa_idx_v2 ? (scores_cap_groups + 64) : scores_cap_groups;
         idx_batch = desired_idx_batch(scores_cap_groups);
-        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_stride * sizeof(float)));
         if (graphs_captured) capture_graphs(false);
     }
 
@@ -868,6 +873,15 @@ struct Qwen4IQEngine {
         CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
         CUDA_CHECK(cudaMalloc(&d_cublas_ws, 4ULL << 20));
         CUBLAS_CHECK(cublasSetWorkspace(cublas_h, d_cublas_ws, 4ULL << 20));
+        {
+            double* d_rf = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_rf, 96 * sizeof(double)));
+            k_init_qsa_rope_inv_freq<<<1, 64, 0, stream>>>(d_rf, d_rf + 32);
+            CUDA_CHECK(cudaMemcpyToSymbolAsync(c_qsa_rope_inv_freq, d_rf,      32 * sizeof(double), 0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyToSymbolAsync(c_df_rope_inv_freq,  d_rf + 32, 64 * sizeof(double), 0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(d_rf));
+        }
         cvec_scale_mult = cvec_scale;
 
         cudaDeviceProp prop{};
@@ -1621,7 +1635,8 @@ struct Qwen4IQEngine {
             scores_cap_groups = max_groups;
             idx_batch = desired_idx_batch(scores_cap_groups);
         }
-        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_cap_groups * sizeof(float)));
+        scores_stride = qsa_idx_v2 ? (scores_cap_groups + 64) : scores_cap_groups;
+        CUDA_CHECK(cudaMalloc(&d_qsa_scores, (size_t)idx_batch * scores_stride * sizeof(float)));
         size_t max_part_slots = std::max<size_t>({(size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1, (size_t)8 * 16 * 32});
 
         CUDA_CHECK(cudaMalloc(&d_topk_ids,      (size_t)C * 8 * sizeof(int)));
@@ -2107,6 +2122,7 @@ struct Qwen4IQEngine {
                 int qi = qsa_idx++;
                 bool do_qsa_ov = (!DO_PROF && proj_overlap && exact_path);
                 prof_tic();
+                bool qsa_in_half = false;
                 if (do_qsa_ov) {
                     CUDA_CHECK(cudaEventRecord(ev_aux_fork, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_aux_fork, 0));
@@ -2118,38 +2134,48 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
                 } else {
                     bool qsa_reuse = (!exact_path && lw.attn_q.is_s8tc);
-                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path, nullptr, qsa_reuse);
-                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path, nullptr, qsa_reuse);
-                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, nullptr, qsa_reuse);
+                    bool can_qsa_h = (!exact_path && qsa_rope_v2 && pf_half_fuse &&
+                                      lw.attn_q.is_s8tc && lw.attn_k.is_s8tc && lw.attn_v.is_s8tc && lw.attn_idx_qk.is_s8tc);
+                    bool hq = matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, exact_path, nullptr, false,     can_qsa_h);
+                    bool hk = matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, exact_path, nullptr, qsa_reuse, can_qsa_h);
+                    bool hv = matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, exact_path, nullptr, qsa_reuse, can_qsa_h);
+                    bool hi = matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, nullptr, qsa_reuse, can_qsa_h);
+                    qsa_in_half = (hq && hk && hv && hi);
                 }
                 prof_toc(StageProfiler::S_QSA_PROJ);
                 prof_tic();
 
-                if (dynamic_ctx) {
-                    k_qsa_qkv_rope_store_kv_paged_iq<<<dim3(B, 25), 256, 0, stream>>>(
-                        d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
-                        lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
-                        d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
-                        kv_mgr.kv_page_ptrs(qi), kv_mgr.idx_page_ptrs(qi),
-                        is_verify ? d_idx_raw_save[qi] : nullptr,
-                        pos_ptr, pos_imm, kv_mode, tree_arg,
-                        tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
-                } else {
-                    k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
-                        d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
-                        lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
-                        d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
-                        d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
-                        d_idx_k_grp[qi], d_idx_k_sc[qi],
-                        is_verify ? d_idx_raw_save[qi] : nullptr,
-                        pos_ptr, pos_imm, kv_mode, tree_arg,
-                        tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
-                }
-                if (!is_verify) {
-                    k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
-                        d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
-                }
+                auto launch_qsa_store = [&](auto half_tag, auto rope_tag) {
+                    constexpr bool IH = decltype(half_tag)::value;
+                    constexpr bool FR = decltype(rope_tag)::value;
+                    if (dynamic_ctx) {
+                        k_qsa_qkv_rope_store_kv_paged_iq<IH, FR><<<dim3(B, 25), 256, 0, stream>>>(
+                            d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
+                            lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
+                            d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+                            kv_mgr.kv_page_ptrs(qi), kv_mgr.idx_page_ptrs(qi),
+                            is_verify ? d_idx_raw_save[qi] : nullptr,
+                            pos_ptr, pos_imm, kv_mode, tree_arg,
+                            tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
+                    } else {
+                        k_qsa_qkv_rope_store_kv_iq<IH, FR><<<dim3(B, 25), 256, 0, stream>>>(
+                            d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
+                            lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
+                            d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+                            d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                            d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            is_verify ? d_idx_raw_save[qi] : nullptr,
+                            pos_ptr, pos_imm, kv_mode, tree_arg,
+                            tree_arg ? d_tree_idx_k : nullptr, tree_arg ? d_tree_idx_sc : nullptr);
+                    }
+                    if (!is_verify) {
+                        k_qsa_idx_tail_commit<IH><<<1, 128, 0, stream>>>(
+                            d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
+                    }
+                };
+                if      (qsa_in_half && qsa_rope_v2) launch_qsa_store(std::true_type{},  std::true_type{});
+                else if (qsa_rope_v2)                launch_qsa_store(std::false_type{}, std::true_type{});
+                else                                 launch_qsa_store(std::false_type{}, std::false_type{});
 
                 // Native QSA Top-512 Groups Sparse Selection when use_sparse (else exact dense!)
                 const int* topk_arg = nullptr;
@@ -2158,29 +2184,29 @@ struct Qwen4IQEngine {
                         if (dynamic_ctx) {
                             k_qsa_idx_score_s8tc_paged<1><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, 1);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, 1);
                         } else {
                             k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, 1);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, 1);
                         }
-                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups);
+                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_stride);
                     } else if (B <= 8) {
                         if (dynamic_ctx) {
                             k_qsa_idx_score_s8tc_paged<8><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, kv_mgr.idx_page_ptrs(qi),
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, tree_arg);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, B, tree_arg);
                         } else {
                             k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, B, tree_arg);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, B, tree_arg);
                         }
                         if (tree_arg != nullptr) {
                             k_qsa_idx_score_tree_boundary<<<1, 128, 0, stream>>>(
                                 d_idx_q_s8, d_idx_q_sc, d_tree_idx_k, d_tree_idx_sc,
-                                d_qsa_scores, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
+                                d_qsa_scores, pos_ptr, pos_imm, scores_stride, tree_arg);
                         }
-                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_cap_groups, tree_arg);
+                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, scores_stride, tree_arg);
                     } else {
                         // Wave 4.5 + Exp 6.4b + Exp 7.4b: Batched 64-query concurrent QSA indexer
                         // When idx_pages spill to Tier-1 RAM (256K..1M prefill OR T=16..128 verify), gather 1 layer's
@@ -2211,26 +2237,50 @@ struct Qwen4IQEngine {
                             int n_sp = idx_batch64 ? std::max(8, std::min(128, 512 / std::max(n_q8, 1)))
                                                    : ((n_q8 >= 4) ? 64 : 128);
                             if (gather_idx_imm) {
-                                k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                    g_idx_k, g_idx_sc, d_qsa_scores,
-                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                                if (qsa_idx_v2) {
+                                    k_qsa_idx_score_s8tc_batched<true><<<dim3(n_q8, n_sp), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        g_idx_k, g_idx_sc, d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                } else {
+                                    k_qsa_idx_score_s8tc_batched<false><<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        g_idx_k, g_idx_sc, d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                }
                             } else if (dynamic_ctx) {
-                                k_qsa_idx_score_s8tc_batched_paged<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                    kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
-                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb,
-                                    gather_idx_dyn ? g_idx_k : nullptr,
-                                    gather_idx_dyn ? g_idx_sc : nullptr,
-                                    gather_idx_dyn ? d_idx_has_ram : nullptr);
+                                if (qsa_idx_v2) {
+                                    k_qsa_idx_score_s8tc_batched_paged<true><<<dim3(n_q8, n_sp), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb,
+                                        gather_idx_dyn ? g_idx_k : nullptr,
+                                        gather_idx_dyn ? g_idx_sc : nullptr,
+                                        gather_idx_dyn ? d_idx_has_ram : nullptr);
+                                } else {
+                                    k_qsa_idx_score_s8tc_batched_paged<false><<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        kv_mgr.idx_page_ptrs(qi), d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb,
+                                        gather_idx_dyn ? g_idx_k : nullptr,
+                                        gather_idx_dyn ? g_idx_sc : nullptr,
+                                        gather_idx_dyn ? d_idx_has_ram : nullptr);
+                                }
                             } else {
-                                k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                                    d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                                    d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
-                                    pos_ptr, pos_imm + q0, scores_cap_groups, qb);
+                                if (qsa_idx_v2) {
+                                    k_qsa_idx_score_s8tc_batched<true><<<dim3(n_q8, n_sp), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                } else {
+                                    k_qsa_idx_score_s8tc_batched<false><<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                        d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                        d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                        pos_ptr, pos_imm + q0, scores_stride, qb);
+                                }
                             }
                             k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, scores_cap_groups);
+                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, scores_stride);
                         }
                     }
                     topk_arg = d_qsa_topk;
@@ -2268,28 +2318,34 @@ struct Qwen4IQEngine {
                                 k_qsa_union_remap_iq<<<1, 512, 0, stream>>>(tk_q, g_scr, pos_ptr, pos_imm + q0, qb, max_u, 32768, nullptr);
                                 if (kv_mode == 0) {
                                     k_qsa_gather_unique_kv_iq<0><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
-                                    if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_gathered_iq<0, true> <<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
-                                    else              k_qsa_gqa8_f16tc_gathered_iq<0, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_gathered_iq<0, true,  true> <<<dim3(2, qb, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_gathered_iq<0, true,  false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else                           k_qsa_gqa8_f16tc_gathered_iq<0, false, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
                                 } else if (kv_mode == 1) {
                                     k_qsa_gather_unique_kv_iq<1><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
-                                    if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_gathered_iq<1, true> <<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
-                                    else              k_qsa_gqa8_f16tc_gathered_iq<1, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_gathered_iq<1, true,  true> <<<dim3(2, qb, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_gathered_iq<1, true,  false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else                           k_qsa_gqa8_f16tc_gathered_iq<1, false, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
                                 } else {
                                     k_qsa_gather_unique_kv_iq<2><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
-                                    if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_gathered_iq<2, true> <<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
-                                    else              k_qsa_gqa8_f16tc_gathered_iq<2, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_gathered_iq<2, true,  true> <<<dim3(2, qb, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_gathered_iq<2, true,  false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else                           k_qsa_gqa8_f16tc_gathered_iq<2, false, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
                                 }
                             }
                         } else {
                             if (kv_mode == 0) {
-                                if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_paged_iq<0, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                                else              k_qsa_gqa8_f16tc_paged_iq<0, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_paged_iq<0, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_paged_iq<0, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else                           k_qsa_gqa8_f16tc_paged_iq<0, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                             } else if (kv_mode == 1) {
-                                if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_paged_iq<1, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                                else              k_qsa_gqa8_f16tc_paged_iq<1, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_paged_iq<1, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_paged_iq<1, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else                           k_qsa_gqa8_f16tc_paged_iq<1, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                             } else {
-                                if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_paged_iq<2, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                                else              k_qsa_gqa8_f16tc_paged_iq<2, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_paged_iq<2, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_paged_iq<2, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else                           k_qsa_gqa8_f16tc_paged_iq<2, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                             }
                         }
                     } else if (qsa_gather && use_sparse && B >= 2 && B <= 128 && d_pf_W_bf16 != nullptr) {
@@ -2329,14 +2385,17 @@ struct Qwen4IQEngine {
                     if (!is_verify && B >= 64) {
                         // Wave 4: GQA-8 FP16-TC Attention (3.23x faster prefill QSA across BF16/INT8/INT4 KV!)
                         if (kv_mode == 0) {
-                            if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_iq<0, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                            else              k_qsa_gqa8_f16tc_iq<0, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_iq<0, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_iq<0, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else                           k_qsa_gqa8_f16tc_iq<0, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                         } else if (kv_mode == 1) {
-                            if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_iq<1, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                            else              k_qsa_gqa8_f16tc_iq<1, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_iq<1, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_iq<1, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else                           k_qsa_gqa8_f16tc_iq<1, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                         } else {
-                            if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_iq<2, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                            else              k_qsa_gqa8_f16tc_iq<2, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_iq<2, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_iq<2, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else                           k_qsa_gqa8_f16tc_iq<2, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                         }
                     } else {
                         if (kv_mode == 0) {
@@ -2745,8 +2804,13 @@ struct Qwen4IQEngine {
             // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
             GMat kv_m = df_layers[l].qkv.slice_rows(2048, 512);
             matmul_iq(kv_m, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr, d_df_ctx_kv, n_tok, false);
-            k_df_store_ctx_kv<<<dim3(n_tok, 2), 128, 0, stream>>>(
-                d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+            if (qsa_rope_v2) {
+                k_df_store_ctx_kv<true><<<dim3(n_tok, 2), 128, 0, stream>>>(
+                    d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+            } else {
+                k_df_store_ctx_kv<false><<<dim3(n_tok, 2), 128, 0, stream>>>(
+                    d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
+            }
         }
         if (pos_ptr == nullptr) df_ctx_len = base_pos_imm + n_tok;
     }
@@ -2772,8 +2836,13 @@ struct Qwen4IQEngine {
             matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
             if (df_attn_tc) {
                 // Phase 4C (Exp 4.5): BF16-TC Shared-KV Split-KV Attention + Fused Q8_1 (reuses idle Group-C scratch -> 0 VRAM!)
-                k_df_qk_norm_rope_v2<<<dim3(8, 18), 128, 0, stream>>>(
-                    d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                if (qsa_rope_v2) {
+                    k_df_qk_norm_rope_v2<true><<<dim3(8, 18), 128, 0, stream>>>(
+                        d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                } else {
+                    k_df_qk_norm_rope_v2<false><<<dim3(8, 18), 128, 0, stream>>>(
+                        d_df_qkv, dl.q_norm, dl.k_norm, d_q_rot, d_k_raw, ctx_len_ptr, ctx_len_imm);
+                }
                 k_df_attn_splitkv_bf16tc_iq<<<dim3(2, 32), 128, 0, stream>>>(
                     d_q_rot, d_k_raw, d_df_qkv, d_df_k_cache[l], d_df_v_cache[l],
                     d_part_O, d_part_m, d_part_l, ctx_len_ptr, ctx_len_imm);
@@ -3513,6 +3582,9 @@ int main(int argc, char** argv) {
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
+    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + 256B anti-aliased scores_stride
+    bool  qsa_kv_v2           = true; // Phase 9 (Exp 9.2): dim3(2, B) L2-coupled KV heads + PRMT/HMUL2 fast int8->half2 KV dequant in QSA prefill
+    bool  qsa_rope_v2         = true; // Phase 9 (Exp 9.3): precomputed FP64 RoPE inv_freq + 1-warp sincos + QSA QKV half->bf16 fusion (-40 launches)
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3581,6 +3653,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-pf-half-fuse")   pf_half_fuse  = false;
         else if (a == "--no-bf16-mmv512")    bf16_mmv512   = false;
         else if (a == "--no-idx-batch64")    idx_batch64   = false;
+        else if (a == "--no-qsa-idx-v2")     qsa_idx_v2    = false;
+        else if (a == "--no-qsa-kv-v2")      qsa_kv_v2     = false;
+        else if (a == "--no-qsa-rope-v2")    qsa_rope_v2   = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3641,6 +3716,9 @@ int main(int argc, char** argv) {
     eng.pf_half_fuse    = pf_half_fuse;
     eng.bf16_mmv512     = bf16_mmv512;
     eng.idx_batch64     = idx_batch64;
+    eng.qsa_idx_v2      = qsa_idx_v2;
+    eng.qsa_kv_v2       = qsa_kv_v2;
+    eng.qsa_rope_v2     = qsa_rope_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
