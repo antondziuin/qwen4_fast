@@ -1,0 +1,4 @@
+exp_id	preset	t1_ms	t8_ms	df_ms	df_v_ms	commit5_ms	b1_ple_ms	b1_hc_ms	b1_lm_ms	b8_lm_ms	exp_vram_pct	ns_mean_tps	hyb_mean_tps	acc_mean	parity_5p	mt_t1_ms	mt_t234_ms	mt_parity	notes
+exp7_1_on	v2	0.000	0.000	0.000	0.000	0.000	0.000	0.000	0.000	0.000	99.4	190.3	475.2	4.875	5/5	0.0	0.0	SKIP	
+exp7_3_on	v2	0.000	0.000	0.000	0.000	0.000	0.000	0.000	0.000	0.000	99.4	190.3	475.3	4.875	5/5	0.0	0.0	SKIP	
+phase7_final_v2	v2	0.000	0.000	0.000	0.000	0.000	0.000	0.000	0.000	0.000	99.4	190.3	482.5	4.875	5/5	1011.5	61.6	0-DIFF PASS	
