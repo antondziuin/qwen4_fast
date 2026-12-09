@@ -2374,7 +2374,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 tree_idx_k[(size_t)b * 128 + d] = (int8_t)q;
                 if (d == 0) tree_idx_sc[b] = sc;
             }
-            if (!is_tree || b <= 3) {
+            if (!is_tree || b == (int)tree->depth[b]) {
                 idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
                 if (d == 0) idx_k_grp_sc_cache[g] = sc;
             }
@@ -2601,7 +2601,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
                 tree_idx_k[(size_t)b * 128 + d] = (int8_t)q;
                 if (d == 0) tree_idx_sc[b] = sc;
             }
-            if (!is_tree || b <= 3) {
+            if (!is_tree || b == (int)tree->depth[b]) {
                 uint8_t* ipg = idx_page_ptrs[g >> IDX_PAGE_SHIFT];
                 int gloc = g & IDX_PAGE_MASK;
                 reinterpret_cast<int8_t*>(ipg + IDX_PAGE_K_OFF)[(size_t)gloc * 128 + d] = (int8_t)q;
@@ -4172,6 +4172,112 @@ __global__ void __launch_bounds__(256) k_df_grouped_conv_q8(
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         o2[j] = __floats2bfloat162_rn(yf[2*j], yf[2*j+1]);
+        float2 qr = __bfloat1622float2(o2[j]);
+        yf[2*j] = qr.x; yf[2*j+1] = qr.y;
+    }
+    reinterpret_cast<uint4*>(out + (size_t)b * HIDDEN_SIZE)[tid] = ov;
+    if (out_q8 != nullptr) {
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(yf[j]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        float d = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int sum_q = 0, sub = tid & 3, blk = tid >> 2;
+        block_q8_1* dst = out_q8 + (size_t)b * 64 + blk;
+        alignas(4) int8_t q8[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int q = max(-127, min(127, __float2int_rn(yf[j] * inv_d)));
+            q8[j] = (int8_t)q; sum_q += q;
+        }
+        int* dq = reinterpret_cast<int*>(dst->qs + sub * 8);
+        const int* sq8 = reinterpret_cast<const int*>(q8);
+        dq[0] = sq8[0]; dq[1] = sq8[1];
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
+        if (sub == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+}
+
+// Phase 5 (Exp 5.4): Fused DFlash2 Grouped-Conv(side=1) + Residual Add + RMSNorm + Optional Q8_1
+// Eliminates 10 kernel launches + 10 global d_df_c1 R/W per DFlash2 draft (100% bit-exact!)
+// Grid: (8), Block: (256)
+__global__ void __launch_bounds__(256) k_df_grouped_conv_add_rmsnorm_q8(
+    const __nv_bfloat16* __restrict__ x,      // [8, 2048] (d_df_o or d_df_dn)
+    const __nv_bfloat16* __restrict__ coeffs, // [8, 512]
+    const __nv_bfloat16* __restrict__ base,   // [2, 2, 2048]
+    __nv_bfloat16* __restrict__ residual,     // [8, 2048] (d_df_x, updated in-place)
+    const __nv_bfloat16* __restrict__ weight, // [2048] (next RMSNorm weight)
+    __nv_bfloat16* __restrict__ out,          // [8, 2048] (d_df_xn)
+    block_q8_1* __restrict__ out_q8           // [8, 64] (nullable)
+) {
+    int b = blockIdx.x, tid = threadIdx.x;
+    int g = (tid * 8) >> 4;
+    float c0_off = __bfloat162float(coeffs[(size_t)b * 512 + 2 * 128 + g]);
+    float c1_off = __bfloat162float(coeffs[(size_t)b * 512 + 3 * 128 + g]);
+
+    uint4 xv0 = reinterpret_cast<const uint4*>(x + (size_t)b * HIDDEN_SIZE)[tid];
+    uint4 bv0 = reinterpret_cast<const uint4*>(base + 2 * HIDDEN_SIZE)[tid];
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv0);
+
+    float df[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 fx = __bfloat1622float2(x2[j]), fb = __bfloat1622float2(b2[j]);
+        df[2*j+0] = (fb.x + c0_off) * fx.x;
+        df[2*j+1] = (fb.y + c0_off) * fx.y;
+    }
+    if (b >= 1) {
+        uint4 xv1 = reinterpret_cast<const uint4*>(x + (size_t)(b - 1) * HIDDEN_SIZE)[tid];
+        uint4 bv1 = reinterpret_cast<const uint4*>(base + 3 * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* x12 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+        const __nv_bfloat162* b12 = reinterpret_cast<const __nv_bfloat162*>(&bv1);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(x12[j]), fb = __bfloat1622float2(b12[j]);
+            df[2*j+0] = fmaf(fb.x + c1_off, fx.x, df[2*j+0]);
+            df[2*j+1] = fmaf(fb.y + c1_off, fx.y, df[2*j+1]);
+        }
+    }
+
+    uint4 rv = reinterpret_cast<const uint4*>(residual + (size_t)b * HIDDEN_SIZE)[tid];
+    uint4 wv = reinterpret_cast<const uint4*>(weight)[tid];
+    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+
+    float xf[8], wf[8], sq = 0.0f;
+    uint4 nr; __nv_bfloat162* nr2 = reinterpret_cast<__nv_bfloat162*>(&nr);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        __nv_bfloat162 d_bf = __floats2bfloat162_rn(df[2*j], df[2*j+1]);
+        float2 fd = __bfloat1622float2(d_bf), fr = __bfloat1622float2(r2[j]), fw = __bfloat1622float2(w2[j]);
+        __nv_bfloat162 s2 = __floats2bfloat162_rn(fr.x + fd.x, fr.y + fd.y);
+        nr2[j] = s2;
+        float2 fs = __bfloat1622float2(s2);
+        xf[2*j] = fs.x; xf[2*j+1] = fs.y; wf[2*j] = fw.x; wf[2*j+1] = fw.y;
+        sq = fmaf(fs.x, fs.x, fmaf(fs.y, fs.y, sq));
+    }
+    reinterpret_cast<uint4*>(residual + (size_t)b * HIDDEN_SIZE)[tid] = nr;
+
+    sq = warp_reduce_sum(sq);
+    __shared__ float sm[8];
+    if ((tid & 31) == 0) sm[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 8) {
+        float v = sm[tid];
+        v += __shfl_xor_sync(0xFFu, v, 4); v += __shfl_xor_sync(0xFFu, v, 2); v += __shfl_xor_sync(0xFFu, v, 1);
+        if (tid == 0) sm[0] = rsqrtf(v * (1.0f / HIDDEN_SIZE) + RMS_NORM_EPS);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    uint4 ov; __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+    float yf[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        o2[j] = __floats2bfloat162_rn(xf[2*j] * inv * wf[2*j], xf[2*j+1] * inv * wf[2*j+1]);
         float2 qr = __bfloat1622float2(o2[j]);
         yf[2*j] = qr.x; yf[2*j+1] = qr.y;
     }
