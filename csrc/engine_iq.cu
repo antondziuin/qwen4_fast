@@ -321,6 +321,7 @@ struct Qwen4IQEngine {
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
+    bool  s8tc_pf             = true; // Phase 6 (Exp 6.1): software-pipelined prefetch in s8tc_packed_16r_sk4 & HC sk4x8
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -654,8 +655,13 @@ struct Qwen4IQEngine {
                         if (out_f32) k_s8tc_packed_16r_sk8<GT, BT, true> <<<dim3(n_tiles, gy), 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
                         else         k_s8tc_packed_16r_sk8<GT, BT, false><<<dim3(n_tiles, gy), 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
                     } else { \
-                        if (out_f32) k_s8tc_packed_16r_sk4<GT, BT, true> <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
-                        else         k_s8tc_packed_16r_sk4<GT, BT, false><<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                        if (s8tc_pf && BT == 1) { \
+                            if (out_f32) k_s8tc_packed_16r_sk4<GT, BT, true,  true> <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                            else         k_s8tc_packed_16r_sk4<GT, BT, false, true> <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                        } else { \
+                            if (out_f32) k_s8tc_packed_16r_sk4<GT, BT, true,  false><<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                            else         k_s8tc_packed_16r_sk4<GT, BT, false, false><<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, B); \
+                        } \
                     } \
                 } while (0)
                 DISPATCH_S8TC_TYPE(W.gtype, CALL_S8P);
@@ -1827,7 +1833,10 @@ struct Qwen4IQEngine {
                 auto launch_sk4 = [&](auto bt_tag) {
                     constexpr int BT = decltype(bt_tag)::value;
                     int gz = (B + BT * 8 - 1) / (BT * 8);
-                    #define CALL_HC_SK4(GT) k_s8tc_packed_16r_sk4x8_part<GT, BT><<<dim3(n_tiles, 4, gz), 256, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B)
+                    #define CALL_HC_SK4(GT) do { \
+                        if (s8tc_pf && BT == 1) k_s8tc_packed_16r_sk4x8_part<GT, BT, true> <<<dim3(n_tiles, 4, gz), 256, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B); \
+                        else                    k_s8tc_packed_16r_sk4x8_part<GT, BT, false><<<dim3(n_tiles, 4, gz), 256, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B); \
+                    } while (0)
                     DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK4);
                     #undef CALL_HC_SK4
                 };
@@ -3211,6 +3220,7 @@ int main(int argc, char** argv) {
     bool  df_attn_tc          = true; // Phase 4C (Exp 4.5): GQA-8 Batch-8 BF16-TC Split-KV DFlash2 attention + inline Q8_1
     bool  df_conv_fuse        = true; // Phase 5 (Exp 5.4): fused DFlash2 grouped_conv(side=1)+add_rmsnorm_q8 (-10 launches)
     bool  qsa_gather          = true; // Phase 5 (Exp 5.6): deduplicated QSA RAM-UVA gather for B=2..8 sparse (4x faster 64K-1M!)
+    bool  s8tc_pf             = true; // Phase 6 (Exp 6.1): software-pipelined prefetch in s8tc_packed_16r_sk4 & HC sk4x8
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3266,6 +3276,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-df-attn-tc")     df_attn_tc = false;
         else if (a == "--no-df-conv-fuse")   df_conv_fuse = false;
         else if (a == "--no-qsa-gather")     qsa_gather   = false;
+        else if (a == "--no-s8tc-pf")        s8tc_pf      = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3315,6 +3326,7 @@ int main(int argc, char** argv) {
     eng.df_attn_tc      = df_attn_tc;
     eng.df_conv_fuse    = df_conv_fuse;
     eng.qsa_gather      = qsa_gather;
+    eng.s8tc_pf         = s8tc_pf;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);

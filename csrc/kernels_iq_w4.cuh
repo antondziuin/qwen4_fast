@@ -508,6 +508,51 @@ __device__ __forceinline__ void mma_packed_tile_step(
     }
 }
 
+// Phase 6 (Exp 6.1): Software-pipelined compute half of mma_packed_tile_step (BT == 1 -> 0 reg spills, 2x DRAM MLP!)
+template<int GTYPE>
+__device__ __forceinline__ void mma_packed_tile_compute_bt1(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    float dw0, float dm0, float dw1, float dm1,
+    const block_q8_1* __restrict__ X_q8, int n_blks, int blk, int active_B,
+    int gid, int gth,
+    float acc[1][4]
+) {
+    uint32_t b0 = 0u, b1 = 0u;
+    if (gid < active_B) {
+        const block_q8_1* bx = X_q8 + (size_t)gid * n_blks + blk;
+        b0 = (uint32_t)get_int_b4(bx->qs, gth);
+        b1 = (uint32_t)get_int_b4(bx->qs, gth + 4);
+    }
+    int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
+    float2 ds0 = (t0 < active_B) ? __half22float2(X_q8[(size_t)t0 * n_blks + blk].ds) : make_float2(0.0f, 0.0f);
+    float2 ds1 = (t1 < active_B) ? __half22float2(X_q8[(size_t)t1 * n_blks + blk].ds) : make_float2(0.0f, 0.0f);
+
+    if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, 0u, 0u, b0, 0u);
+        int h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+        mma_m16n8k32_s8(h0, h1, h2, h3, 0u, 0u, a2, a3, 0u, b1);
+        acc[0][0] += ds0.x * (dw0 * (float)s0 + dm0 * (float)h0);
+        acc[0][1] += ds1.x * (dw0 * (float)s1 + dm0 * (float)h1);
+        acc[0][2] += ds0.x * (dw1 * (float)s2 + dm1 * (float)h2);
+        acc[0][3] += ds1.x * (dw1 * (float)s3 + dm1 * (float)h3);
+    } else {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, a2, a3, b0, b1);
+        if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K) {
+            acc[0][0] += dw0 * ds0.x * (float)s0 - dm0 * ds0.y;
+            acc[0][1] += dw0 * ds1.x * (float)s1 - dm0 * ds1.y;
+            acc[0][2] += dw1 * ds0.x * (float)s2 - dm1 * ds0.y;
+            acc[0][3] += dw1 * ds1.x * (float)s3 - dm1 * ds1.y;
+        } else {
+            acc[0][0] += dw0 * ds0.x * (float)s0;
+            acc[0][1] += dw0 * ds1.x * (float)s1;
+            acc[0][2] += dw1 * ds0.x * (float)s2;
+            acc[0][3] += dw1 * ds1.x * (float)s3;
+        }
+    }
+}
+
 // 4 warps = 64 rows/block (best for K == 256 -> hc_up 4.75x faster! Grid.y supports arbitrary B = 1..128!)
 template<int GTYPE, int BT, bool OUT_F32 = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
@@ -653,7 +698,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
 }
 
 // 4-warp split-K per 16-row tile (best for N=512..12288, K>=512 — guaranteed 0-diff across B=1..128!)
-template<int GTYPE, int BT, bool OUT_F32 = false>
+template<int GTYPE, int BT, bool OUT_F32 = false, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -677,8 +722,26 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    for (int blk = wid; blk < n_blks; blk += 4) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        if (wid < n_blks) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp + (size_t)wid * TB, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            int blk = wid;
+            for (; blk + 4 < n_blks; blk += 4) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 4) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+        }
+    } else {
+        for (int blk = wid; blk < n_blks; blk += 4) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     __shared__ float sm[4][16][8];
@@ -2509,7 +2572,7 @@ __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
 
 // 4-Way Multi-Block Split-K s8tc_packed for small-N huge-K (hc_down_inj [260, 8192] -> 68+ blocks = 83% SM!)
 // Grid: (n_tiles=17, 4 /*split-K*/, ceil(B/(BT*8))), Block: (256 = 8 warps), BT <= 4 -> 0 register spills!
-template<int GTYPE, int BT>
+template<int GTYPE, int BT, bool PREFETCH = false>
 __global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk4x8_part(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -2537,8 +2600,26 @@ __global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk4x8_part(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    for (int blk = blk0 + wid; blk < blk1; blk += 8) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        if (blk0 + wid < blk1) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            int blk = blk0 + wid;
+            unpack_s8tc_tile<GTYPE>(tp + (size_t)blk * TB, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            for (; blk + 8 < blk1; blk += 8) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 8) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+        }
+    } else {
+        for (int blk = blk0 + wid; blk < blk1; blk += 8) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     __shared__ float sm[8][16][8];
