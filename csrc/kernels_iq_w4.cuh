@@ -823,7 +823,7 @@ __global__ void __launch_bounds__(256) k_s8tc_packed_16r_sk8(
 }
 
 // Coalesced Packed LM-Head Argmax Stage 1 (873 GB/s at B=8, 0-diff across B=1..128 via grid.y!)
-template<int GTYPE, int BT>
+template<int GTYPE, int BT, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_lmhead_packed_argmax(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -852,8 +852,23 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax(
         float acc[BT][4];
         #pragma unroll
         for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
-        for (int blk = 0; blk < n_blks; ++blk) {
-            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        if constexpr (PREFETCH && BT == 1) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            for (int blk = 0; blk + 1 < n_blks; ++blk) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 1) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, n_blks - 1, loc_B, gid, gth, acc);
+        } else {
+            for (int blk = 0; blk < n_blks; ++blk) {
+                mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+            }
         }
         int r0 = tile_idx * 16 + gid, r1 = r0 + 8;
         #pragma unroll
@@ -902,7 +917,7 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax(
 }
 
 // Coalesced Packed DFlash2 Top-16 LM-Head (Q4_0 -> 0.38 ms full 248K vocab!)
-template<int GTYPE>
+template<int GTYPE, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,  // [7, 64]
@@ -934,8 +949,23 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_packed(
         int row0 = tile_idx * 16;
         const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB;
         float acc[1][4] = {{0,0,0,0}};
-        for (int blk = 0; blk < n_blks; ++blk) {
-            mma_packed_tile_step<GTYPE, 1>(tp + (size_t)blk * TB, X_q8, n_blks, blk, 7, lane, gid, gth, acc);
+        if constexpr (PREFETCH) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            for (int blk = 0; blk + 1 < n_blks; ++blk) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 1) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_q8, n_blks, blk, 7, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_q8, n_blks, n_blks - 1, 7, gid, gth, acc);
+        } else {
+            for (int blk = 0; blk < n_blks; ++blk) {
+                mma_packed_tile_step<GTYPE, 1>(tp + (size_t)blk * TB, X_q8, n_blks, blk, 7, lane, gid, gth, acc);
+            }
         }
         int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
         bool beat = false;
@@ -2683,7 +2713,7 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj_sk4(
 
 // Dual-Matrix 1-Launch s8tc_packed (computes sh_g AND sh_u in 1 single 64-block launch = 78% SM!)
 // Grid: (2 * n_tiles, ceil(B / (BT * 8))), Block: (128), BT <= 4 -> low register pressure & 0 spills!
-template<int GTYPE, int BT>
+template<int GTYPE, int BT, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_dual_16r_sk4(
     const uint8_t* __restrict__ W0_tiles,
     const uint8_t* __restrict__ W1_tiles,
@@ -2714,8 +2744,26 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_dual_16r_sk4(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    for (int blk = wid; blk < n_blks; blk += 4) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        if (wid < n_blks) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp + (size_t)wid * TB, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            int blk = wid;
+            for (; blk + 4 < n_blks; blk += 4) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 4) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+        }
+    } else {
+        for (int blk = wid; blk < n_blks; blk += 4) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     __shared__ float sm[4][16][8];

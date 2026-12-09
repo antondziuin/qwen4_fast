@@ -331,6 +331,7 @@ struct Qwen4IQEngine {
     int scores_cap_groups = 16384;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
     int pf_chunk = 256;
+    int sm_count = 82;
     int max_verify_T = 8;
     int idx_batch = 64;
     bool use_s8tc_packed = false;
@@ -819,6 +820,7 @@ struct Qwen4IQEngine {
 
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        sm_count = prop.multiProcessorCount;
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         double total_gib = (double)total_b / (1024.0 * 1024.0 * 1024.0);
@@ -2264,9 +2266,15 @@ struct Qwen4IQEngine {
                 auto launch_sh_dual = [&](auto bt_tag) {
                     constexpr int BT = decltype(bt_tag)::value;
                     int gy = (B + BT * 8 - 1) / (BT * 8);
-                    #define CALL_SH_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(dual_g, gy), 128, 0, sh_st>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
-                    DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL);
-                    #undef CALL_SH_DUAL
+                    if (s8tc_pf && BT == 1) {
+                        #define CALL_SH_DUAL_PF(GT) k_s8tc_packed_dual_16r_sk4<GT, BT, true><<<dim3(dual_g, gy), 128, 0, sh_st>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
+                        DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL_PF);
+                        #undef CALL_SH_DUAL_PF
+                    } else {
+                        #define CALL_SH_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT, false><<<dim3(dual_g, gy), 128, 0, sh_st>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
+                        DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL);
+                        #undef CALL_SH_DUAL
+                    }
                 };
                 if      (B <= 8)  launch_sh_dual(std::integral_constant<int, 1>{});
                 else if (B <= 16) launch_sh_dual(std::integral_constant<int, 2>{});
@@ -2602,12 +2610,23 @@ struct Qwen4IQEngine {
 
         // Wave 4: Coalesced INT8-TC DFlash2 Top-16 LM-Head (0.38 ms on Q4_0 copy, 0.58 ms on packed Q6_K!)
         if (d_df_lm_q4 != nullptr) {
-            k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(
-                d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit);
+            if (s8tc_pf) {
+                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0, true><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(
+                    d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit);
+            } else {
+                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0, false><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(
+                    d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit);
+            }
         } else if (w_lm_head.is_s8tc) {
-            #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit)
-            DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
-            #undef CALL_DFLM_P
+            if (s8tc_pf) {
+                #define CALL_DFLM_PF(GT) k_df_lmhead_topk16_stage1_packed<GT, true><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit)
+                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_PF);
+                #undef CALL_DFLM_PF
+            } else {
+                #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT, false><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit)
+                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
+                #undef CALL_DFLM_P
+            }
         } else {
             switch (w_lm_head.gtype) {
                 case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
@@ -3179,14 +3198,20 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
     if (do_prof && prof_ptr) { prof_ptr->toc(StageProfiler::S_OUT_HC, stream); prof_ptr->tic(stream); }
 
     // Wave 4.7: 873 GB/s coalesced INT8-TC LM-Head Argmax (100% 0-DIFF across T=1, 8, 16, 32, 64, 128!)
-    constexpr int lm_parts = 492;
+    int lm_parts = std::min(512, std::max(64, sm_count * 6));
     if (w_lm_head.is_s8tc) {
         auto launch_lm_p = [&](auto bt_tag) {
             constexpr int BT = decltype(bt_tag)::value;
             int gy = (lm_B + BT * 8 - 1) / (BT * 8);
-            #define CALL_LMP(GT) k_lmhead_packed_argmax<GT, BT><<<dim3(lm_parts, gy), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B)
-            DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP);
-            #undef CALL_LMP
+            if (s8tc_pf && BT == 1) {
+                #define CALL_LMP_PF(GT) k_lmhead_packed_argmax<GT, BT, true><<<dim3(lm_parts, gy), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B)
+                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP_PF);
+                #undef CALL_LMP_PF
+            } else {
+                #define CALL_LMP(GT) k_lmhead_packed_argmax<GT, BT, false><<<dim3(lm_parts, gy), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B)
+                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_LMP);
+                #undef CALL_LMP
+            }
         };
         if      (lm_B <= 8)  launch_lm_p(std::integral_constant<int, 1>{});
         else if (lm_B <= 16) launch_lm_p(std::integral_constant<int, 2>{});
