@@ -554,7 +554,7 @@ __device__ __forceinline__ void mma_packed_tile_compute_bt1(
 }
 
 // 4 warps = 64 rows/block (best for K == 256 -> hc_up 4.75x faster! Grid.y supports arbitrary B = 1..128!)
-template<int GTYPE, int BT, bool OUT_F32 = false>
+template<int GTYPE, int BT, bool OUT_F32 = false, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -578,8 +578,25 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    for (int blk = 0; blk < n_blks; ++blk) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        if (n_blks > 0) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            for (int blk = 0; blk + 1 < n_blks; ++blk) {
+                uint32_t na0, na1, na2, na3;
+                float ndw0, ndm0, ndw1, ndm1;
+                unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 1) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+                mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, blk, loc_B, gid, gth, acc);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+            }
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, X_sub, n_blks, n_blks - 1, loc_B, gid, gth, acc);
+        }
+    } else {
+        for (int blk = 0; blk < n_blks; ++blk) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     int r0 = row0 + gid, r1 = r0 + 8;
@@ -603,10 +620,10 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_64r(
     }
 }
 
-// Exp 2.3: Fused HC Up ([8192, 256] s8tc_packed) + 4-Stream Mix Finalize + inline Q8_1 [B, 64]
+// Exp 2.3 + Exp 7.1: Fused HC Up ([8192, 256] s8tc_packed) + 4-Stream Mix Finalize + inline Q8_1 [B, 64]
 // Eliminates d_hc_up[B, 8192] global R/W and 80 launches of k_hc_mix_finalize_q8!
 // Grid: (64 /*2048/32*/, ceil(B / (BT*8))), Block: (256 = 8 warps = 4 streams x 2 tiles of 16 dims)
-template<int GTYPE, int BT>
+template<int GTYPE, int BT, bool PREFETCH = false>
 __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     const uint8_t* __restrict__ W_tiles,      // [512, 8] tiles of GTYPE
     const block_q8_1* __restrict__ X_q8,      // [B, 8] (K=256)
@@ -627,10 +644,11 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     int tile_idx = s * 128 + blk32 * 2 + sub;
 
     __shared__ block_q8_1 s_x[BT * 8][8];
-    int total_x = loc_B * 8;
-    for (int i = threadIdx.x; i < total_x; i += 256) {
-        int lt = i >> 3, kb = i & 7;
-        s_x[lt][kb] = X_q8[(size_t)(b_off + lt) * 8 + kb];
+    {
+        const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(X_q8 + (size_t)b_off * 8);
+        uint32_t* sx_u32      = reinterpret_cast<uint32_t*>(&s_x[0][0]);
+        int n_u32 = loc_B * 8 * (int)(sizeof(block_q8_1) / sizeof(uint32_t));
+        for (int i = threadIdx.x; i < n_u32; i += 256) sx_u32[i] = x_u32[i];
     }
     __syncthreads();
 
@@ -641,9 +659,25 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
-    #pragma unroll
-    for (int blk = 0; blk < 8; ++blk) {
-        mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, &s_x[0][0], 8, blk, loc_B, lane, gid, gth, acc);
+    if constexpr (PREFETCH && BT == 1) {
+        uint32_t a0, a1, a2, a3;
+        float dw0, dm0, dw1, dm1;
+        unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+        #pragma unroll
+        for (int blk = 0; blk < 7; ++blk) {
+            uint32_t na0, na1, na2, na3;
+            float ndw0, ndm0, ndw1, ndm1;
+            unpack_s8tc_tile<GTYPE>(tp + (size_t)(blk + 1) * TB, lane, gid, na0, na1, na2, na3, ndw0, ndm0, ndw1, ndm1);
+            mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, &s_x[0][0], 8, blk, loc_B, gid, gth, acc);
+            a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+            dw0 = ndw0; dm0 = ndm0; dw1 = ndw1; dm1 = ndm1;
+        }
+        mma_packed_tile_compute_bt1<GTYPE>(a0, a1, a2, a3, dw0, dm0, dw1, dm1, &s_x[0][0], 8, 7, loc_B, gid, gth, acc);
+    } else {
+        #pragma unroll
+        for (int blk = 0; blk < 8; ++blk) {
+            mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, &s_x[0][0], 8, blk, loc_B, lane, gid, gth, acc);
+        }
     }
 
     // Store BF16 up outputs in SMEM (2.1 KB, half SMEM!) so warp `wid` reads `normed` with
@@ -1359,9 +1393,10 @@ __global__ void __launch_bounds__(256) k_moe_down_t1_v2(
     }
 }
 
-// Exp 2.4: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
+// Exp 2.4 + Exp 7.2a: 256-thread (16 rows/block) SMEM-cached Grouped MoE Down (B <= 64, 100% 0-diff!)
+// MAX4=true removes the register-bloating <8> template branch & halves s_inter SMEM -> higher sm_120 occupancy!
 // Grid: (max_exp_grid, 128 /*2048/16*/), Block: (256 -> 16 rows/block, 16 lanes/row)
-template<int DN_TYPE>
+template<int DN_TYPE, bool MAX4 = false>
 __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -1389,16 +1424,24 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
     int sub8 = lane & 7;
     int kbx  = lane >> 3;
 
-    __shared__ block_q8_1 s_inter[8][16]; // 4.6 KB
-    __shared__ int   s_tok[8];
-    __shared__ int   s_slot[8];
-    __shared__ float s_w[8];
+    constexpr int CH = MAX4 ? 4 : 8;
+    __shared__ block_q8_1 s_inter[CH][16];
+    __shared__ int   s_tok[CH];
+    __shared__ int   s_slot[CH];
+    __shared__ float s_w[CH];
 
-    for (int chunk = 0; chunk < cnt; chunk += 8) {
-        int m = min(8, cnt - chunk);
-        if (threadIdx.x < m * 16) {
-            int t = threadIdx.x >> 4, b = threadIdx.x & 15;
-            s_inter[t][b] = inter_q8[(size_t)(start + chunk + t) * 16 + b];
+    for (int chunk = 0; chunk < cnt; chunk += CH) {
+        int m = min(CH, cnt - chunk);
+        if constexpr (MAX4) {
+            const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(inter_q8 + (size_t)(start + chunk) * 16);
+            uint32_t*       dst_u32 = reinterpret_cast<uint32_t*>(&s_inter[0][0]);
+            int n_u32 = m * 16 * (int)(sizeof(block_q8_1) / sizeof(uint32_t));
+            for (int i = threadIdx.x; i < n_u32; i += 256) dst_u32[i] = src_u32[i];
+        } else {
+            if (threadIdx.x < m * 16) {
+                int t = threadIdx.x >> 4, b = threadIdx.x & 15;
+                s_inter[t][b] = inter_q8[(size_t)(start + chunk + t) * 16 + b];
+            }
         }
         if (threadIdx.x < m) {
             int pos = start + chunk + threadIdx.x;
@@ -1431,7 +1474,7 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
                     s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
                     if (lane == 0) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
                 }
-            } else if (m <= 4) {
+            } else if (MAX4 || m <= 4) {
                 float acc[4] = {0,0,0,0};
                 dot256_sub8_typed<DN_TYPE, 4>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
                 #pragma unroll
@@ -1444,20 +1487,22 @@ __global__ void __launch_bounds__(256) k_moe_down_grouped_v2(
                     if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
                 }
             } else {
-                float acc[8] = {0,0,0,0,0,0,0,0};
-                dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
-                #pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    float s = acc[t];
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
-                    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
-                    if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                if constexpr (!MAX4) {
+                    float acc[8] = {0,0,0,0,0,0,0,0};
+                    dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, &s_inter[0][0], 16, acc);
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        float s = acc[t];
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                        if (lane == 0 && t < m) moe_part8[((size_t)s_tok[t] * TOP_K + s_slot[t]) * HIDDEN_SIZE + row] = s * s_w[t];
+                    }
                 }
             }
         }
-        if (chunk + 8 < cnt) __syncthreads();
+        if (chunk + CH < cnt) __syncthreads();
     }
 }
 
@@ -2555,7 +2600,7 @@ __global__ void __launch_bounds__(256) k_bf16_mmv_1row_256(
 
 // Native BF16 Tensor Core GEMV for B <= 64 (attn.k/v/idx_qk, DF2 aconv/mconv_proj, output_hc!)
 // Grid: (ceil(N/16), ceil(B/8)), Block: (128 = 4-warp split-K) -> 100% 0-diff across B=1..64!
-template<bool OUT_F32 = false>
+template<bool OUT_F32 = false, bool PREFETCH = false>
 __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
     const __nv_bfloat16* __restrict__ W,
     const __nv_bfloat16* __restrict__ X,
@@ -2576,15 +2621,40 @@ __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
     const __nv_bfloat16* xp  = (gid < loc_B) ? (X + (size_t)(b0 + gid) * K) : nullptr;
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int k = wid * 16; k < K; k += 64) {
-        int c0 = k + gth * 2, c1 = c0 + 8;
-        uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
-        uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
-        uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
-        uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
-        uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
-        uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
-        mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+    if constexpr (PREFETCH) {
+        int k = wid * 16;
+        if (k < K) {
+            int c0 = k + gth * 2, c1 = c0 + 8;
+            uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
+            uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
+            uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
+            uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
+            uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
+            uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
+            for (; k + 64 < K; k += 64) {
+                int nc0 = (k + 64) + gth * 2, nc1 = nc0 + 8;
+                uint32_t na0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + nc0) : 0u;
+                uint32_t na1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + nc0) : 0u;
+                uint32_t na2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + nc1) : 0u;
+                uint32_t na3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + nc1) : 0u;
+                uint32_t nbx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + nc0) : 0u;
+                uint32_t nbx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + nc1) : 0u;
+                mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+                a0 = na0; a1 = na1; a2 = na2; a3 = na3; bx0 = nbx0; bx1 = nbx1;
+            }
+            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+        }
+    } else {
+        for (int k = wid * 16; k < K; k += 64) {
+            int c0 = k + gth * 2, c1 = c0 + 8;
+            uint32_t a0 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c0) : 0u;
+            uint32_t a1 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c0) : 0u;
+            uint32_t a2 = v0 ? *reinterpret_cast<const uint32_t*>(rp0 + c1) : 0u;
+            uint32_t a3 = v1 ? *reinterpret_cast<const uint32_t*>(rp1 + c1) : 0u;
+            uint32_t bx0 = xp ? *reinterpret_cast<const uint32_t*>(xp + c0) : 0u;
+            uint32_t bx1 = xp ? *reinterpret_cast<const uint32_t*>(xp + c1) : 0u;
+            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, bx0, bx1);
+        }
     }
     __shared__ float sm[4][16][8];
     int t0 = 2 * gth, t1 = t0 + 1;
@@ -2983,6 +3053,166 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
             int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
             sorted_tok[pos]  = i >> 3;
             sorted_slot[pos] = i & 7;
+        }
+    }
+}
+
+// Phase 7 (Exp 7.3): 1-Launch Warp-Per-Token Fused Router Softmax + Top-8 + 256-Expert Grouping (B = 2..8)
+// Eliminates 40 launches of k_moe_group_tokens_wl + 40 global d_topk_ids round-trips + 120 block barriers!
+// Exact stride-32 warp reduction order matches k_router_topk8_1bar_iq bit-for-bit -> 100% 0-DIFF with B=1!
+// Grid: (1), Block: (256 = 8 warps, 1 warp per token b=0..B-1)
+__global__ void __launch_bounds__(256) k_router_topk8_group_b8_iq(
+    const float* __restrict__ logits, // [B, 256]
+    int B,
+    int* __restrict__ topk_ids,       // [B, 8]
+    float* __restrict__ topk_w,       // [B, 8]
+    int* __restrict__ exp_counts,     // [256]
+    int* __restrict__ exp_offsets,    // [257]
+    int* __restrict__ active_exps,    // [256]
+    int* __restrict__ n_active_out,   // [1]
+    int* __restrict__ sorted_tok,     // [B * 8]
+    int* __restrict__ sorted_slot,    // [B * 8]
+    float topk_thresh = 1.0f,
+    int min_k = 8
+) {
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    __shared__ int s_cnt[256];
+    __shared__ int s_off[257];
+    __shared__ int s_wsum[8];
+    __shared__ int s_act_off[8];
+    __shared__ int s_topk_ids[64];
+
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    if (wid < B) {
+        const float* lp = logits + (size_t)wid * NUM_EXPERTS;
+        float v[8];
+        float wm[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            v[w]  = lp[w * 32 + lane];
+            wm[w] = warp_reduce_max(v[w]);
+        }
+        float gmax = fmaxf(fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3])),
+                           fmaxf(fmaxf(wm[4], wm[5]), fmaxf(wm[6], wm[7])));
+
+        float ev[8];
+        float ws[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            ev[w] = __expf(v[w] - gmax);
+            ws[w] = warp_reduce_sum(ev[w]);
+        }
+        float gsum = (ws[0] + ws[1] + ws[2] + ws[3]) + (ws[4] + ws[5] + ws[6] + ws[7]);
+
+        float prob[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) prob[w] = ev[w] / gsum;
+
+        int   out_id[8];
+        float out_v[8];
+        float wsum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float bv = prob[0];
+            int   bi = lane;
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                int idx = w * 32 + lane;
+                if (prob[w] > bv || (prob[w] == bv && idx < bi)) { bv = prob[w]; bi = idx; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            out_id[k] = bi;
+            out_v[k]  = bv;
+            wsum += bv;
+            if ((bi & 31) == lane) prob[bi >> 5] = -2.0f;
+        }
+
+        if (lane < 8) {
+            int out_e = out_id[lane];
+            float out_w = out_v[lane] / wsum;
+            if (topk_thresh < 1.0f && min_k < 8) {
+                int mk = max(1, min(8, min_k));
+                float target = topk_thresh * wsum;
+                float cum = 0.0f;
+                int kept_k = 8;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    cum += out_v[k];
+                    if (k + 1 >= mk && cum >= target) { kept_k = k + 1; break; }
+                }
+                float kept_sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) if (k < kept_k) kept_sum += out_v[k];
+                if (lane < kept_k) {
+                    out_w = out_v[lane] / kept_sum;
+                } else {
+                    out_e = -1;
+                    out_w = 0.0f;
+                }
+            }
+            topk_ids[(size_t)wid * 8 + lane] = out_e;
+            topk_w  [(size_t)wid * 8 + lane] = out_w;
+            s_topk_ids[wid * 8 + lane]       = out_e;
+            if (out_e >= 0) atomicAdd(&s_cnt[out_e], 1);
+        }
+    }
+    __syncthreads();
+
+    int c = s_cnt[tid];
+    exp_counts[tid] = c;
+
+    int p_c = c;
+    int p_a = (c > 0) ? 1 : 0;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int vc = __shfl_up_sync(0xFFFFFFFFu, p_c, off); if (lane >= off) p_c += vc;
+        int va = __shfl_up_sync(0xFFFFFFFFu, p_a, off); if (lane >= off) p_a += va;
+    }
+    if (lane == 31) { s_wsum[wid] = p_c; s_act_off[wid] = p_a; }
+    __syncthreads();
+
+    if (wid == 0 && lane < 8) {
+        int wc = s_wsum[lane], wa = s_act_off[lane];
+        int tc = wc, ta = wa;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int xc = __shfl_up_sync(0xFFu, tc, off); if (lane >= off) tc += xc;
+            int xa = __shfl_up_sync(0xFFu, ta, off); if (lane >= off) ta += xa;
+        }
+        s_wsum[lane]    = tc - wc;
+        s_act_off[lane] = ta - wa;
+        if (lane == 7) {
+            s_off[256]      = tc;
+            exp_offsets[256]= tc;
+            n_active_out[0] = ta;
+        }
+    }
+    __syncthreads();
+
+    int my_off = s_wsum[wid] + (p_c - c);
+    s_off[tid] = my_off;
+    exp_offsets[tid] = my_off;
+    if (c > 0) {
+        int a_pos = s_act_off[wid] + (p_a - 1);
+        active_exps[a_pos] = tid;
+    }
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    int total = B * TOP_K;
+    if (tid < total) {
+        int e = s_topk_ids[tid];
+        if (e >= 0) {
+            int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
+            sorted_tok[pos]  = tid >> 3;
+            sorted_slot[pos] = tid & 7;
         }
     }
 }
@@ -3416,12 +3646,16 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched(
 }
 
 // Paged Batched QSA Indexer Scorer: Grid (n_splits, n_q8_tiles), 1 page lookup per 8-group tile!
+// Optional Exp 7.4b: when d_use_g != nullptr && *d_use_g != 0, reads gathered contiguous VRAM (g_idx_k, g_idx_sc)!
 __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     const int8_t* __restrict__ idx_q_s8,          // [B, 4, 128]
     const float* __restrict__ idx_q_sc,           // [B, 4]
     uint8_t* const* __restrict__ idx_page_ptrs,   // [max_idx_pages] -> 1024 groups/page
     float* __restrict__ scores_out,               // [B, scores_stride]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int total_B
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int total_B,
+    const int8_t* __restrict__ g_idx_k = nullptr,
+    const float* __restrict__ g_idx_sc = nullptr,
+    const int* __restrict__ d_use_g = nullptr
 ) {
     int q0 = blockIdx.y * 8;
     if (q0 >= total_B) return;
@@ -3433,6 +3667,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     const int8_t* iq = idx_q_s8 + (size_t)q0 * 4 * 128;
     const float*  is = idx_q_sc + (size_t)q0 * 4;
     float*        so = scores_out + (size_t)q0 * scores_stride;
+    const bool use_g = (g_idx_k != nullptr && g_idx_sc != nullptr && d_use_g != nullptr && d_use_g[0] != 0 && n_groups <= 262144);
 
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int gid = lane >> 2, gth = lane & 3;
@@ -3457,10 +3692,19 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc_batched_paged(
     int g_start = (blockIdx.x * 4 + wid) * 8;
     int g_step  = gridDim.x * 32;
     for (int gb = g_start; gb < n_groups; gb += g_step) {
-        const uint8_t* ipg = idx_page_ptrs[gb >> IDX_PAGE_SHIFT];
-        const int8_t*  idx_k_grp_p    = reinterpret_cast<const int8_t*>(ipg + IDX_PAGE_K_OFF);
-        const float*   idx_k_grp_sc_p = reinterpret_cast<const float*>(ipg + IDX_PAGE_SC_OFF);
-        int gloc_base = gb & IDX_PAGE_MASK;
+        const int8_t* idx_k_grp_p;
+        const float*  idx_k_grp_sc_p;
+        int gloc_base;
+        if (use_g) {
+            idx_k_grp_p    = g_idx_k;
+            idx_k_grp_sc_p = g_idx_sc;
+            gloc_base      = gb;
+        } else {
+            const uint8_t* ipg = idx_page_ptrs[gb >> IDX_PAGE_SHIFT];
+            idx_k_grp_p    = reinterpret_cast<const int8_t*>(ipg + IDX_PAGE_K_OFF);
+            idx_k_grp_sc_p = reinterpret_cast<const float*>(ipg + IDX_PAGE_SC_OFF);
+            gloc_base      = gb & IDX_PAGE_MASK;
+        }
         int gn = gb + gid;
         bool valid_g = (gn < n_groups);
         int gloc = gloc_base + gid;
@@ -4345,15 +4589,23 @@ __global__ void __launch_bounds__(128) k_df_attn_stage2_q8(
 // ============================================================================
 // 9. Phase 5 (Exp 5.6): QSA Deduplicated RAM-UVA Gather for B=2..8 Sparse (2K..1M!)
 //    Eliminates 8x redundant PCIe zero-copy UVA reads when Tier-1 RAM pages are active!
-// Phase 6 (Exp 6.4b): Gather a single layer's paged idx_pages ONCE from Tier-1 RAM UVA into
-// contiguous VRAM (reusing idle 48 MiB d_pf_W_bf16; 1M tokens = 33.0 MiB!) before batched prefill idx_score.
-// Cuts 512K-1M prefill indexer PCIe reads by 64x (100% bit-exact 0-DIFF!).
+// Phase 6/7 (Exp 6.4b + Exp 7.4b): Gather a single layer's paged idx_pages ONCE from Tier-1 RAM UVA into
+// contiguous VRAM (reusing idle 48 MiB d_pf_W_bf16; 1M tokens = 33.0 MiB!) before batched idx_score.
+// Works both in prefill (total_groups_imm > 0) AND inside CUDA Graphs (d_base_pos != nullptr, d_enable != nullptr)!
 __global__ void __launch_bounds__(256) k_qsa_gather_idx_pages_iq(
     uint8_t* const* __restrict__ idx_page_ptrs,
     int8_t* __restrict__ out_k,
     float* __restrict__ out_sc,
-    int total_groups
+    int total_groups_imm,
+    const int* __restrict__ d_base_pos = nullptr,
+    int pos_imm_plus_B = 0,
+    const int* __restrict__ d_enable = nullptr
 ) {
+    if (d_enable != nullptr && d_enable[0] == 0) return;
+    int total_groups = (total_groups_imm > 0)
+        ? total_groups_imm
+        : ((((d_base_pos != nullptr) ? d_base_pos[0] : 0) + pos_imm_plus_B) >> 2);
+    if (total_groups <= 0 || total_groups > 262144) return;
     int n_pages = (total_groups + IDX_PAGE_GROUPS - 1) >> IDX_PAGE_SHIFT;
     int tid = threadIdx.x;
     for (int p = blockIdx.x; p < n_pages; p += gridDim.x) {
