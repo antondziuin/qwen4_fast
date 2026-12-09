@@ -19,8 +19,8 @@ FONT_SANS_REG = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf
 FONT_MONO_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
 FONT_MONO_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
-# Canvas (16:9 high-DPI crisp for X/Twitter)
-W, H = 1440, 860
+# Canvas (high-DPI crisp for X/Twitter — 13 NVIDIA Home GPU rows)
+W, H = 1440, 912
 
 # Palette (matches qwen4-fast.vercel.app obsidian dark theme)
 BG = (9, 9, 11)
@@ -55,15 +55,16 @@ def draw_rounded_rect(draw: ImageDraw.ImageDraw, xy, radius: int, fill=None, out
 
 def load_rows():
     data = json.loads(DATA_PATH.read_text())
-    # Pick the 12 distinct home consumer GPUs (using --fp4 for RTX 5090 so each card appears once cleanly!)
+    # Pick the 12 Home NVIDIA GPUs (RTX 5090 --fp6 flagship + RTX 3090 4-bit UD-IQ4_XS alongside IQ3_XXS!)
     want_ids = [
-        "rtx5090_fp4",
+        "rtx5090_fp6",
         "rtx4090",
         "rtx5080",
         "rtx5070ti",
         "rtx4080",
         "rtx4070sti",
         "rtx3090",
+        "rtx3090_ud_iq4xs",
         "rtx5060ti",
         "rtx3080ti",
         "rtx4070ti",
@@ -88,10 +89,16 @@ def load_rows():
             badge = f"{sp:.1f}×"
         else:
             badge = ""
+        if g["track"] == "nvfp4":
+            qlabel = "NVFP4+MXFP6 (--fp6)" if gid == "rtx5090_fp6" else "NVFP4"
+        elif g["track"] == "ud_iq4_xs":
+            qlabel = "UD-IQ4_XS (4-bit)"
+        else:
+            qlabel = "IQ3_XXS"
         rows.append({
             "id": gid,
             "name": g["shortName"],
-            "sub": f"{g['vramLabel']} · {'NVFP4' if g['track']=='nvfp4' else 'IQ3_XXS'}",
+            "sub": f"{g['vramLabel']} · {qlabel}",
             "ours": float(g["avgOut"]),
             "base": float(lc_tg),
             "badge": badge,
@@ -130,10 +137,10 @@ def render_frame(rows, base_prog: float, gain_prog_list, fonts):
 
     # Chart geometry
     left_label_x = 56
-    bar_x0 = 326
+    bar_x0 = 336
     bar_x1 = 1136
     bar_w = bar_x1 - bar_x0
-    max_tps = 1600.0
+    max_tps = 1500.0
 
     chart_top = 132
     row_h = 52
@@ -148,7 +155,7 @@ def render_frame(rows, base_prog: float, gain_prog_list, fonts):
             draw_rounded_rect(d, (44, ry + 3, W - 44, ry + row_h - 3), 8, fill=(21, 21, 26))
 
     # Pass 2: Vertical gridlines
-    for tick in [0, 400, 800, 1200, 1600]:
+    for tick in [0, 300, 600, 900, 1200, 1500]:
         gx = int(bar_x0 + (tick / max_tps) * bar_w)
         d.line([(gx, chart_top - 8), (gx, chart_bottom + 4)], fill=GRID, width=1)
         lbl = f"{tick:,}" if tick > 0 else "0"

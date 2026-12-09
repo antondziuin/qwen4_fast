@@ -18,10 +18,12 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
 #include "../model_format_iq.hpp"
 #include "nvme_store.hpp"
+#include "sam_lookup.hpp"
 #include "shaders_embedded.hpp"
 
 using namespace q4iq;
@@ -376,14 +378,36 @@ struct Qwen4MetalEngine {
         if (!suf) { std::fprintf(stderr, "Unsupported gtype %u\n", W.gtype); std::exit(1); }
         MmvParams p{W.N, W.K, (uint32_t)W.row_bytes, B};
         if (W.N <= 2048 && W.K >= 1024) {
-            std::string kname = std::string("sgmma_sk_") + suf + (out_f32 ? "_f32" : "_bf16");
+            if (B > 8) {
+                std::string kname = std::string("sgmma_sk_pf32_") + suf + (out_f32 ? "_f32" : "_bf16");
+                [enc setComputePipelineState:pso(kname)];
+                [enc setBuffer:W.buf offset:W.offset atIndex:0];
+                [enc setBuffer:X_buf offset:X_off atIndex:1];
+                [enc setBuffer:Y_buf offset:Y_off atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                NSUInteger gx = (NSUInteger)((W.N + 7) / 8);
+                NSUInteger gy = (NSUInteger)((B + 15) / 16);
+                [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                std::string kname = std::string("sgmma_sk_") + suf + (out_f32 ? "_f32" : "_bf16");
+                [enc setComputePipelineState:pso(kname)];
+                [enc setBuffer:W.buf offset:W.offset atIndex:0];
+                [enc setBuffer:X_buf offset:X_off atIndex:1];
+                [enc setBuffer:Y_buf offset:Y_off atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                NSUInteger gx = (NSUInteger)((W.N + 7) / 8);
+                NSUInteger gy = (NSUInteger)((B + 7) / 8);
+                [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else if (B > 8) {
+            std::string kname = std::string("sgmma_pf32_") + suf + (out_f32 ? "_f32" : "_bf16");
             [enc setComputePipelineState:pso(kname)];
             [enc setBuffer:W.buf offset:W.offset atIndex:0];
             [enc setBuffer:X_buf offset:X_off atIndex:1];
             [enc setBuffer:Y_buf offset:Y_off atIndex:2];
             [enc setBytes:&p length:sizeof(p) atIndex:3];
-            NSUInteger gx = (NSUInteger)((W.N + 7) / 8);
-            NSUInteger gy = (NSUInteger)((B + 7) / 8);
+            NSUInteger gx = (NSUInteger)((W.N + 63) / 64);
+            NSUInteger gy = (NSUInteger)((B + 15) / 16);
             [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             std::string kname = std::string("sgmma_") + suf + "_b8_" + (out_f32 ? "f32" : "bf16");
@@ -502,8 +526,8 @@ struct Qwen4MetalEngine {
                 kv_mode = (eff_mem >= (30ULL << 30) && max_seq <= 65536) ? 0 : 1;
             }
             if (eff_mem >= (30ULL << 30))      { max_verify_T = 64; pf_chunk = 128; }
-            else if (eff_mem >= (20ULL << 30)) { max_verify_T = 32; pf_chunk = 128; }
-            else                               { max_verify_T = 16; pf_chunk = 64;  }
+            else if (eff_mem >= (20ULL << 30)) { max_verify_T = 64; pf_chunk = 128; }
+            else                               { max_verify_T = 64; pf_chunk = 64;  }
 
             // 1. Open main .q4iq file & load dense weights into single shared MTLBuffer
             Q4IQFile mf;
@@ -724,11 +748,12 @@ struct Qwen4MetalEngine {
                 uint64_t res_b = (uint64_t)std::max(reserve_mb, 768) << 20;
                 uint64_t ws_cap = (rec_ws_bytes > res_b) ? (rec_ws_bytes - res_b) : (rec_ws_bytes * 8 / 10);
                 uint64_t ram_cap = (hw_mem_bytes <= (18ULL << 30))
-                                 ? (uint64_t)(hw_mem_bytes * 0.66) // ~10.56 GiB on a clean 16 GB Mac
+                                 ? (uint64_t)(hw_mem_bytes * 0.61) // ~9.76 GiB safe ceiling on 16 GB Mac
                                  : (uint64_t)(hw_mem_bytes * 0.78);
-                // Live headroom: physical RAM minus already-wired/compressed minus OS+active margin
-                uint64_t busy_b = sys_wired + sys_comp + (2560ULL << 20);
-                uint64_t live_cap = (hw_mem_bytes > busy_b) ? (hw_mem_bytes - busy_b) : (4096ULL << 20);
+                // Live headroom: physical RAM minus already-wired and active non-reclaimable compressed pages
+                uint64_t comp_eff = std::min<uint64_t>(sys_comp / 2, 1536ULL << 20);
+                uint64_t busy_b = sys_wired + comp_eff + (2048ULL << 20);
+                uint64_t live_cap = (hw_mem_bytes > busy_b) ? (hw_mem_bytes - busy_b) : (4608ULL << 20);
                 live_cap = std::max<uint64_t>(live_cap, 4608ULL << 20);
                 target_budget = std::min({ws_cap, ram_cap, live_cap});
             }
@@ -767,10 +792,14 @@ struct Qwen4MetalEngine {
                         order.push_back({l, e});
             }
 
+            // Allow up to 16 GiB per static slab (3 slabs = 48 GiB max -> fits IQ4_XS/Q4_K_M/Q6_K/Q8_0 on 32-512 GB Macs!)
+            size_t max_slab_bytes = std::min<size_t>((size_t)(max_buf_bytes * 7 / 8), 16ULL << 30);
+            size_t max_static_cap = 3ULL * max_slab_bytes;
+
             size_t stage_stride = align256(max_blob_bytes);
             int stage_slots = 0;
             size_t stage_bytes = 0;
-            if (avail_for_exp >= total_exp_bytes) {
+            if (avail_for_exp >= total_exp_bytes && total_exp_bytes <= max_static_cap) {
                 need_cold_stream = false;
                 exp_stage = dummy_buf;
             } else {
@@ -789,7 +818,6 @@ struct Qwen4MetalEngine {
             }
 
             // Assign static hot experts across <= 3 slabs (respecting maxBufferLength!)
-            size_t max_slab_bytes = std::min<size_t>((size_t)(max_buf_bytes * 7 / 8), 4ULL << 30);
             size_t slab_sizes[3] = {0, 0, 0};
             std::vector<int> exp_slab_id(NUM_LAYERS * NUM_EXPERTS, -1);
             std::vector<uint64_t> exp_slab_off(NUM_LAYERS * NUM_EXPERTS, 0);
@@ -823,6 +851,12 @@ struct Qwen4MetalEngine {
                     cold_cache.slot_of[key] = prewarm_lru;
                     prewarm_lru++;
                 }
+            }
+            if (!need_cold_stream && static_experts != total_experts) {
+                std::fprintf(stderr,
+                    "[Metal] FATAL: static expert slab overflow (%d/%d placed, max_slab=%.2f GiB). Enable cold stream or lower quant.\n",
+                    static_experts, total_experts, max_slab_bytes / 1073741824.0);
+                std::exit(1);
             }
             if (prewarm_lru > 0) cold_cache.tick = 2;
 
@@ -1735,7 +1769,8 @@ struct Qwen4MetalEngine {
 
     std::vector<int64_t> generate_nospec(
         const std::vector<int64_t>& prompt_ids, int max_new,
-        const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec
+        const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
+        bool stream_tokens = false
     ) {
         double t0 = now_sec();
         int64_t tok = prefill(prompt_ids);
@@ -1745,6 +1780,7 @@ struct Qwen4MetalEngine {
         out.reserve(max_new);
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(tok);
+        if (stream_tokens) { std::printf("T %lld\n", (long long)tok); std::fflush(stdout); }
         if (is_stop(tok) || max_new <= 1) { dec_sec = 1e-9; return out; }
 
         double td0 = now_sec();
@@ -1754,6 +1790,7 @@ struct Qwen4MetalEngine {
             tok = reinterpret_cast<const int64_t*>(b_out_ids.contents)[0];
             cur_pos += 1;
             out.push_back(tok);
+            if (stream_tokens) { std::printf("T %lld\n", (long long)tok); std::fflush(stdout); }
             if (is_stop(tok)) break;
         }
         dec_sec = now_sec() - td0;
@@ -1763,7 +1800,8 @@ struct Qwen4MetalEngine {
     std::vector<int64_t> generate_spec(
         const std::vector<int64_t>& prompt_ids, int max_new,
         const std::vector<int64_t>& stop_ids, bool use_prompt_lookup,
-        double& pf_sec, double& dec_sec, double& avg_accept
+        double& pf_sec, double& dec_sec, double& avg_accept,
+        bool stream_tokens = false
     ) {
         double t0 = now_sec();
         int64_t anchor = prefill(prompt_ids);
@@ -1775,71 +1813,43 @@ struct Qwen4MetalEngine {
         auto is_stop = [&](int64_t t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
         out.push_back(anchor);
         hist.push_back(anchor);
+        if (stream_tokens) { std::printf("T %lld\n", (long long)anchor); std::fflush(stdout); }
         if (is_stop(anchor) || max_new <= 1) { dec_sec = 1e-9; avg_accept = 1.0; return out; }
 
-        struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
-        std::unordered_map<uint64_t, PosRing> ngram4_pos;
-        auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
-            uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
-            h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ULL;
-            h ^= (uint64_t)c * 0x94D049BB133111EBULL;
-            h ^= (uint64_t)d * 0x517CC1B727220A95ULL;
-            return h;
-        };
-        auto insert4 = [&](int idx) {
-            if (idx < 3) return;
-            auto& ring = ngram4_pos[hash4(hist[idx-3], hist[idx-2], hist[idx-1], hist[idx])];
-            ring.p[ring.n & 3] = idx;
-            ring.n++;
-        };
+        SamLookup sam;
         if (use_prompt_lookup) {
-            for (int i = 3; i < (int)hist.size() - 1; ++i) insert4(i);
+            for (int64_t t : hist) sam.extend(t);
         }
 
         double td0 = now_sec();
         int steps = 0, total_acc = 0;
-        int pl_win = 8;
+        int pl_win = 16;
         int64_t draft_blk[128], verify_ids[128];
 
         while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
             int T = 8;
             bool got_lookup = false;
             if (use_prompt_lookup && hist.size() >= 4) {
-                size_t hs = hist.size();
-                int mpos = -1, best_ctx = -1, best_avail = 0;
-                auto it4 = ngram4_pos.find(hash4(hist[hs-4], hist[hs-3], hist[hs-2], hist[hs-1]));
-                if (it4 != ngram4_pos.end()) {
-                    const auto& ring = it4->second;
-                    int cnt = std::min(4, ring.n);
-                    for (int r = 0; r < cnt; ++r) {
-                        int cand = ring.p[(ring.n - 1 - r) & 3];
-                        if (cand < 3 || cand >= (int)hs - 1) continue;
-                        if (hist[cand-3] != hist[hs-4] || hist[cand-2] != hist[hs-3] ||
-                            hist[cand-1] != hist[hs-2] || hist[cand]   != hist[hs-1]) continue;
-                        int avail = (int)hs - 1 - cand;
-                        if (avail < 4) continue;
-                        int ctx = 4;
-                        while (ctx < 16 && cand - ctx >= 0 && (int)hs - 1 - ctx >= 0 &&
-                               hist[cand - ctx] == hist[hs - 1 - ctx]) ctx++;
-                        if (ctx > best_ctx || (ctx == best_ctx && avail > best_avail && best_avail < pl_win)) {
-                            best_ctx = ctx; best_avail = avail; mpos = cand;
+                uint32_t match_len = 0;
+                uint32_t ep = sam.find(hist, &match_len);
+                if (ep != SamLookup::NONE) {
+                    int avail = (int)hist.size() - (int)ep;
+                    if (avail >= 4 && (match_len >= 4 || (match_len >= 3 && avail >= 8))) {
+                        int rem_new = max_new - (int)out.size();
+                        if (match_len >= 8 && avail >= 32)       pl_win = std::max(pl_win, std::min(64, max_verify_T));
+                        else if (match_len >= 5 && avail >= 16)  pl_win = std::max(pl_win, std::min(32, max_verify_T));
+                        int cap_win = std::min(pl_win, max_verify_T);
+                        if      (cap_win >= 64 && avail >= 24 && rem_new >= 24 && cur_pos + 64 < max_seq) T = 64;
+                        else if (cap_win >= 32 && avail >= 12 && rem_new >= 12 && cur_pos + 32 < max_seq) T = 32;
+                        else if (cap_win >= 16 && avail >= 6  && rem_new >= 6  && cur_pos + 16 < max_seq) T = 16;
+                        else T = 8;
+                        draft_blk[0] = anchor;
+                        for (int k = 1; k < T; ++k) {
+                            int idx = (int)ep + (k - 1);
+                            draft_blk[k] = (idx < (int)hist.size()) ? hist[idx] : hist.back();
                         }
+                        got_lookup = true;
                     }
-                }
-                int avail = (mpos >= 0) ? ((int)hs - 1 - mpos) : 0;
-                if (avail >= 4) {
-                    int rem_new = max_new - (int)out.size();
-                    if (best_ctx >= 8 && avail >= 32) pl_win = std::max(pl_win, std::min(32, max_verify_T));
-                    int cap_win = std::min(pl_win, max_verify_T);
-                    if      (cap_win >= 64 && avail >= 32 && rem_new >= 32 && cur_pos + 64 < max_seq) T = 64;
-                    else if (cap_win >= 32 && avail >= 16 && rem_new >= 16 && cur_pos + 32 < max_seq) T = 32;
-                    else if (cap_win >= 16 && avail >= 8  && rem_new >= 8  && cur_pos + 16 < max_seq) T = 16;
-                    else T = 8;
-                    draft_blk[0] = anchor;
-                    for (int k = 1; k < T; ++k) {
-                        draft_blk[k] = (k <= avail) ? hist[mpos + k] : hist[mpos + avail];
-                    }
-                    got_lookup = true;
                 }
             }
 
@@ -1862,7 +1872,7 @@ struct Qwen4MetalEngine {
                 if (n_acc == T)         pl_win = std::min(max_verify_T, pl_win * 2);
                 else if (n_acc * 2 < T) pl_win = std::max(8, pl_win / 2);
             } else {
-                pl_win = 8;
+                pl_win = 16;
             }
 
             commit_verify_state(draft_blk, n_acc, cur_pos);
@@ -1872,12 +1882,20 @@ struct Qwen4MetalEngine {
             total_acc += n_acc;
 
             bool stopped = false;
+            size_t prev_sz = out.size();
             for (int k = 0; k < n_acc && (int)out.size() < max_new; ++k) {
                 int64_t tok = verify_ids[k];
                 out.push_back(tok);
                 hist.push_back(tok);
-                if (use_prompt_lookup && hist.size() >= 5) insert4((int)hist.size() - 2);
+                if (use_prompt_lookup) sam.extend(tok);
                 if (is_stop(tok)) { stopped = true; break; }
+            }
+            if (stream_tokens && out.size() > prev_sz) {
+                std::printf("T ");
+                for (size_t k = prev_sz; k < out.size(); ++k)
+                    std::printf("%s%lld", (k > prev_sz) ? "," : "", (long long)out[k]);
+                std::printf("\n");
+                std::fflush(stdout);
             }
             if (stopped) break;
             anchor = verify_ids[n_acc - 1];
@@ -2065,6 +2083,24 @@ struct Qwen4MetalEngine {
             [enc setBytes:&grp length:sizeof(grp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }, 20);
+        bench_gpu("L0 gdn_rec B=64", 16.0, [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:pso("k_gdn_recurrence")];
+            [enc setBuffer:b_gdn_qkvz offset:0 atIndex:0];
+            [enc setBuffer:b_gdn_ba_f32 offset:0 atIndex:1];
+            [enc setBuffer:layers[0].gdn_neg_A.buf offset:layers[0].gdn_neg_A.offset atIndex:2];
+            [enc setBuffer:layers[0].gdn_dt_bias.buf offset:layers[0].gdn_dt_bias.offset atIndex:3];
+            [enc setBuffer:b_gdn_state[0] offset:0 atIndex:4];
+            [enc setBuffer:b_gdn_core offset:0 atIndex:5];
+            GdnRecParams grp{64, 0, 1};
+            [enc setBytes:&grp length:sizeof(grp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 10);
+        bench_gpu("L0 gdn_qkvz B=64", layers[0].gdn_qkvz.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].gdn_qkvz, b_mixed, 0, b_gdn_qkvz, 0, 64, false);
+        }, 10);
+        bench_gpu("L0 gdn_out B=64", layers[0].gdn_out.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].gdn_out, b_gdn_core, 0, b_block_out, 0, 64, false);
+        }, 10);
         reset_state();
         std::fflush(stdout);
     }
@@ -2119,9 +2155,10 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
-    int max_seq = 16384, max_new = 128, kv_mode = -1, reserve_mb = 1024, force_vram = 0, df_vocab = VOCAB_SIZE, cold_lru_slots = 0;
+    int max_seq = 16384, max_new = 128, kv_mode = -1, reserve_mb = 1024, force_vram = 0, df_vocab = 98304, cold_lru_slots = 0;
     float cvec_scale = 1.0f;
     bool profile_step = false;
+    bool serve_stdin = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2136,6 +2173,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-expert-profile") dump_prof = next();
         else if (a == "--profile-step")    profile_step = true;
         else if (a == "--no-wy")           { /* accepted for CLI parity */ }
+        else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
@@ -2163,6 +2201,60 @@ int main(int argc, char** argv) {
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
 
+    auto stop_ids = parse_i64_csv(stop_str);
+
+    if (serve_stdin) {
+        std::vector<int64_t> w_ids = {9707, 1879};
+        double wp = 0.0, wd = 0.0, wa = 1.0;
+        eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
+        if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
+        std::printf("READY\n");
+        std::fflush(stdout);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+            std::istringstream iss(line);
+            std::string cmd, req_mode, req_stops_str, req_ids_str;
+            int req_max_new = 512;
+            if (!(iss >> cmd >> req_mode >> req_max_new >> req_stops_str >> req_ids_str) || cmd != "GEN") {
+                std::printf("ERR bad_request\n");
+                std::fflush(stdout);
+                continue;
+            }
+            auto req_prompt = parse_i64_csv(req_ids_str);
+            if (req_prompt.empty()) {
+                std::printf("ERR empty_prompt\n");
+                std::fflush(stdout);
+                continue;
+            }
+            int avail = eng.max_seq - (int)req_prompt.size() - 16;
+            if (avail < 1) {
+                std::printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
+                std::fflush(stdout);
+                continue;
+            }
+            if (req_max_new < 1) req_max_new = 1;
+            if (req_max_new > avail) req_max_new = avail;
+            auto req_stops = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
+            double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
+            std::vector<int64_t> out;
+            if (req_mode == "nospec" || !eng.has_dflash) {
+                out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, true);
+            } else {
+                bool use_pl = (req_mode == "hybrid");
+                out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true);
+            }
+            double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
+            double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+            std::printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+            std::fflush(stdout);
+        }
+        eng.flush_binary_archive();
+        return 0;
+    }
+
     std::vector<std::vector<int64_t>> prompts;
     if (!ids_file.empty()) {
         std::ifstream ifs(ids_file);
@@ -2180,7 +2272,6 @@ int main(int argc, char** argv) {
     } else {
         prompts.push_back(parse_i64_csv(ids_str));
     }
-    auto stop_ids = parse_i64_csv(stop_str);
 
     double run_t0 = now_sec();
     for (size_t pi = 0; pi < prompts.size(); ++pi) {

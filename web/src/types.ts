@@ -17,7 +17,7 @@ export interface GpuBenchmark {
   arch: string;
   powerW: number | null;
   quant: string;
-  track: 'nvfp4' | 'iq3_xxs' | 'metal';
+  track: 'nvfp4' | 'ud_iq4_xs' | 'iq3_xxs' | 'metal';
   diskGb: number;
   expertsResident: string;
   vramUsedGiB: string;
