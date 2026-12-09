@@ -245,15 +245,23 @@ const TIERS: Tier[] = [
   {
     key: '8',
     range: '8 GB',
-    title: 'GPUs — honest note',
-    devices: 'Not a fast tier',
-    quants: [],
-    muted: true,
+    title: 'Hybrid CPU+PCIe offload',
+    devices: 'RTX 3070 · 4060',
+    quants: ['GSQ-RCO-IQ3_XXS'],
+    badge: 'Wave 12.5',
     facts: [
-      <>Qwen4-35B-A3B packs 14–19 GiB of MoE weights plus a 10.73 GiB PLE n-gram table.</>,
-      <>On 8 GB VRAM over half the experts must stream over PCIe from CPU RAM, cutting speed sharply.</>,
       <>
-        We recommend <b>12 GB+ NVIDIA</b> (+ 32 GB system RAM) or <b>16 GB+ Apple Silicon</b> for fast local decode.
+        <b className="mono">154.4 tok/s</b> <span className="mono">standard-v1</span> short (<b className="mono">+20.5%</b> vs Strata) ·{' '}
+        <b className="mono">176.4</b> greedy / <b className="mono">167.8</b> sample 16P
+      </>,
+      <>
+        <b className="mono">37.4%</b> hot experts in VRAM (<span className="mono">7.46 / 7.66 GiB</span>) + exact AVX2/PCIe co-exec
+      </>,
+      <>
+        <b className="mono">3/3 128/128</b> 0-diff parity · <span className="mono">32K</span> INT8 KV
+      </>,
+      <>
+        <span className="mono">22.96 GiB</span> host RAM buffers (<b className="mono">32–64 GB</b> RAM rec.; verified on 125 GiB host)
       </>,
     ],
   },
@@ -291,7 +299,7 @@ function Hero() {
       <div className="hero-inner">
         <a className="eyebrow mono" href={RELEASES_URL} target="_blank" rel="noreferrer">
           <span className="eyebrow-dot" aria-hidden="true" />
-          v0.3.0 <span className="eyebrow-sep">·</span> Apache-2.0 <span className="eyebrow-sep">·</span> CUDA &amp;
+          v0.3.1 <span className="eyebrow-sep">·</span> Apache-2.0 <span className="eyebrow-sep">·</span> CUDA &amp;
           Apple Silicon
           <span className="eyebrow-arrow" aria-hidden="true">
             →

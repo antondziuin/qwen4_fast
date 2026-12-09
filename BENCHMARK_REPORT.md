@@ -2,7 +2,9 @@
 
 > **Model**: `Qwen4-35B-A3B-NVFP4` (35B total / ~3B active MoE, 40 layers = 30 GDN + 10 QSA + 256-expert NVFP4 MoE + 81× HyperConnections + Layer-1 Engram/PLE zero-copy UVA) + `DFlash2` 5-layer speculative drafter (`K = 8`).
 > **Hardware**: `1× NVIDIA GeForce RTX 5090` (Blackwell `sm_120a`, 170 SMs, 32 GB GDDR7 `1,792 GB/s`, 96 MiB L2, 575 W, CUDA 13.2.86, zero-Python C++17/CUDA engine, `24.45 / 31.36 GiB` VRAM used, `6.91 GiB` free).
-> **Date**: December 6, 2026.
+> **Date**: December 6, 2026 (Updated December 9, 2026 with `v0.3.1` 5-Card Apples-to-Apples vs `Strata v0.2.29` & `Basalt v0.7.2` Addendum).
+
+> **`v0.3.1` Addendum (Dec 9, 2026):** For the complete Carbon-High-audited 5-card apples-to-apples suite vs official **`Strata v0.2.29`** (`RTX 3070 8 GB`, `RTX 4070 12 GB`, `RTX 3090 24 GB`, `RTX 4090 24 GB`, `RTX 5090 32 GB`) and the direct RTX 5090 575 W comparison against **`Basalt v0.7.2`** (`NVFP4` — where Basalt v0.7.2 reached `727.5` greedy / `708.9` sample 16P decode and `35K` prefill vs `qwen4_fast --fp4` `669.3` / `626.7` decode, `5.4×` faster short TTFT `0.022s` vs `0.119s`, `+8.6%` greedy Edit, and `--fp6` `10/12` vs `9/12` sanity), see **[`docs/BENCHMARKS.md#2-5-card-apples-to-apples-vs-strata-v0229--blackwell-basalt-v072-v031`](docs/BENCHMARKS.md)** and raw receipts in `benchmarks/a2a_*`.
 
 ---
 
@@ -363,7 +365,7 @@ In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35
 | **`524,288` (`512K`)** | `--fp4`, **INT4 KV** (W22a, `31.03 GiB`) | `10,874` / `10,827` | `48.22 / 48.43 s` | `238.2 tok/s` | `530.3 tok/s` | `3.45` | **`128/128`** | **PASS** |
 | **`1,000,000` (`1M`)** | `--fp4`, **INT4 KV** (W22a, `31.03 GiB`) | **`9,027`** / `9,024` | **`110.78 / 110.81 s`** | **`199.9 tok/s`** | **`430.8 tok/s`** | `3.05` | **`128/128`** | **PASS** |
 
-- **Live Pelican-Riding-a-Bicycle SVG Capture (`assets/pelican_bike_fp6_demo.gif`)**: `qwen4_fast --fp6` (`100%` exact BF16 `lm_head`, `--kv fp8`, `1× RTX 5090`) generated `4,096` SVG tokens in **`4.92s` real-time (`833.2 tok/s`, `avg_accept=4.497`, `4096/4096` 0-diff bit-exact parity `nospec == dflash2`)**; `--fp4` also generated a complete `4,071`-token pelican SVG in `4.17s` (`975.3 tok/s`, `4096/4096` parity).
+- **4,096-Token Long SVG Generation Capture (Dec 7 historical)**: `qwen4_fast --fp6` (`100%` exact BF16 `lm_head`, `--kv fp8`, `1× RTX 5090`) generated `4,096` SVG tokens in **`4.92s` real-time (`833.2 tok/s`, `avg_accept=4.497`, `4096/4096` 0-diff bit-exact parity `nospec == dflash2`)**; `--fp4` also generated `4,071` SVG tokens in `4.17s` (`975.3 tok/s`, `4096/4096` parity).
 
 ### Round 5 Pod Billing & Teardown Proof
 - **Pod Provisioned**: `nnbpmb5qzltztl` (`qwen4_w22_5090`, Secure Cloud `1× NVIDIA GeForce RTX 5090`, `$1.39/hr`).

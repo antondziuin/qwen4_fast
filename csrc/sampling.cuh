@@ -26,78 +26,159 @@ struct SampleDist {
     float probs[SAMPLE_TOPK];
 };
 
-// Stage 1: Exact top-64 per 3880-token partition (100% deterministic tie-break: smaller id wins)
-// Grid: dim3(SAMPLE_TOPK_PARTS, B), Block: 256 (8 warps), Shared: ~15.6 KB
+// Order-preserving IEEE-754 float -> uint32 key (f1 > f2 iff key1 > key2 for all finite floats!)
+__device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
+    uint32_t u = __float_as_uint(f);
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+// 4-Pass Exact 8-bit Radix Select on 256-thread block: returns exact 64th-largest sortable u32 key!
+__device__ __forceinline__ uint32_t block_radix_select_kth_desc(
+    const uint32_t* __restrict__ sk, int N, int K_target,
+    uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_warp_tot,
+    uint32_t& s_prefix_out, int& s_rem_out
+) {
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    uint32_t prefix = 0u;
+    int rem = K_target; // 1-based rank remaining (starts at 64)
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        s_hist[tid] = 0u;
+        __syncthreads();
+
+        for (int i = tid; i < N; i += 256) {
+            uint32_t k = sk[i];
+            if ((k & mask) == prefix) {
+                atomicAdd(&s_hist[(k >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        // Reverse inclusive prefix sum over 256 buckets (bucket 255 down to 0)
+        // Map tid -> rev_b = 255 - tid so ascending tid == descending bucket value!
+        uint32_t c = s_hist[255 - tid];
+        uint32_t v = c;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t n = __shfl_up_sync(0xFFFFFFFFu, v, off);
+            if (lane >= off) v += n;
+        }
+        if (lane == 31) s_warp_tot[wid] = v;
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t wt = (lane < 8) ? s_warp_tot[lane] : 0u;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += n;
+            }
+            if (lane < 8) s_warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        uint32_t wbase = (wid > 0) ? s_warp_tot[wid - 1] : 0u;
+        uint32_t incl = wbase + v;
+        uint32_t excl = incl - c;
+
+        if (excl < (uint32_t)rem && incl >= (uint32_t)rem) {
+            s_prefix_out = prefix | ((uint32_t)(255 - tid) << shift);
+            s_rem_out    = rem - (int)excl;
+        }
+        __syncthreads();
+        prefix = s_prefix_out;
+        rem    = s_rem_out;
+    }
+    return prefix;
+}
+
+// Stage 1: Exact top-64 per 3880-token partition via 4-pass Radix Select (10x faster, STACK:0!)
+// 100% deterministic tie-break: smaller id wins.
+// Grid: dim3(SAMPLE_TOPK_PARTS, B), Block: 256 (8 warps), Shared: ~17 KB
 __global__ void __launch_bounds__(256) k_logits_topk64_stage1(
     const float* __restrict__ logits, // [B, 248320]
     float* __restrict__ part_v,       // [B, 64, 64]
     int* __restrict__ part_i          // [B, 64, 64]
 ) {
-    const int p   = blockIdx.x;
-    const int b   = blockIdx.y;
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
+    const int p    = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
     const int lane = tid & 31;
     const int base = p * SAMPLE_PART_LEN;
 
-    __shared__ float sv[SAMPLE_PART_LEN];
-    __shared__ float sw_v[8];
-    __shared__ int   sw_i[8];
+    __shared__ uint32_t sk[SAMPLE_PART_LEN];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wtot[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ int      s_cnt;
 
     const float* row = logits + (size_t)b * SAMPLE_VOCAB_SIZE + base;
     for (int i = tid; i < SAMPLE_PART_LEN; i += 256) {
         float v = row[i];
-        if (!(v > -1e37f)) v = -1e37f; // guard NaN / -inf
-        sv[i] = v;
+        if (!(v > -1e37f)) v = -1e37f;
+        sk[i] = f32_to_sortable_u32(v);
     }
+    if (tid == 0) { s_prefix = 0u; s_rem = SAMPLE_TOPK; s_cnt = 0; }
     __syncthreads();
+
+    const uint32_t T64 = block_radix_select_kth_desc(sk, SAMPLE_PART_LEN, SAMPLE_TOPK, s_hist, s_wtot, s_prefix, s_rem);
 
     float* out_v = part_v + ((size_t)b * SAMPLE_TOPK_PARTS + p) * SAMPLE_TOPK;
     int*   out_i = part_i + ((size_t)b * SAMPLE_TOPK_PARTS + p) * SAMPLE_TOPK;
 
-    for (int k = 0; k < SAMPLE_TOPK; ++k) {
-        float bv = -1e38f;
-        int   bi = SAMPLE_PART_LEN;
-        for (int i = tid; i < SAMPLE_PART_LEN; i += 256) {
-            float v = sv[i];
-            if (v > bv || (v == bv && i < bi)) {
-                bv = v;
-                bi = i;
+    // Pass A: Collect all elements strictly > T64 (guaranteed < 64)
+    for (int i = tid; i < SAMPLE_PART_LEN; i += 256) {
+        if (sk[i] > T64) {
+            int pos = atomicAdd(&s_cnt, 1);
+            if (pos < SAMPLE_TOPK) {
+                float v = row[i];
+                if (!(v > -1e37f)) v = -1e37f;
+                out_v[pos] = v;
+                out_i[pos] = base + i;
             }
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            int   oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) {
-            sw_v[wid] = bv;
-            sw_i[wid] = bi;
-        }
+    }
+    __syncthreads();
+
+    // Pass B: Collect remaining (64 - s_cnt) ties with sk[i] == T64 in exact ascending index order!
+    for (int base_i = 0; base_i < SAMPLE_PART_LEN && s_cnt < SAMPLE_TOPK; base_i += 256) {
+        int i = base_i + tid;
+        bool eq = (i < SAMPLE_PART_LEN) && (sk[i] == T64);
+        uint32_t m = __ballot_sync(0xFFFFFFFFu, eq);
+        int wcnt = __popc(m);
+        if (lane == 0) s_wtot[wid] = (uint32_t)wcnt;
         __syncthreads();
-        if (tid == 0) {
-            float wv = sw_v[0];
-            int   wi = sw_i[0];
-            for (int w = 1; w < 8; ++w) {
-                if (sw_v[w] > wv || (sw_v[w] == wv && sw_i[w] < wi)) {
-                    wv = sw_v[w];
-                    wi = sw_i[w];
-                }
+        int cur_base = s_cnt;
+        int woff = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < wid) woff += (int)s_wtot[w];
+        }
+        int tot_add = woff + wcnt;
+        if (wid == 7 && lane == 0) s_cnt = min(SAMPLE_TOPK, cur_base + tot_add);
+        if (eq) {
+            int rank_in_warp = __popc(m & ((1u << lane) - 1u));
+            int dst = cur_base + woff + rank_in_warp;
+            if (dst < SAMPLE_TOPK) {
+                float v = row[i];
+                if (!(v > -1e37f)) v = -1e37f;
+                out_v[dst] = v;
+                out_i[dst] = base + i;
             }
-            out_v[k] = wv;
-            out_i[k] = base + wi;
-            if (wi < SAMPLE_PART_LEN) sv[wi] = -1e38f;
         }
         __syncthreads();
     }
 }
 
-// Stage 2: Exact global top-64 across all 64 * 64 = 4096 partition winners
-// Grid: dim3(B), Block: 256 (8 warps), Shared: ~32.9 KB
+// Stage 2: Exact global sorted top-64 across 64 * 64 = 4096 partition winners via 4-pass Radix + 64-elem Bitonic Sort!
+// Grid: dim3(B), Block: 256 (8 warps), Shared: ~35 KB
 __global__ void __launch_bounds__(256) k_logits_topk64_stage2(
     const float* __restrict__ part_v, // [B, 4096]
     const int* __restrict__ part_i,   // [B, 4096]
@@ -108,73 +189,122 @@ __global__ void __launch_bounds__(256) k_logits_topk64_stage2(
     constexpr int M = SAMPLE_TOPK_PARTS * SAMPLE_TOPK; // 4096
     const int b    = blockIdx.x;
     const int tid  = threadIdx.x;
-    const int wid  = tid >> 5;
-    const int lane = tid & 31;
 
-    __shared__ float sv[M];
-    __shared__ int   si[M];
-    __shared__ float sw_v[8];
-    __shared__ int   sw_id[8];
-    __shared__ int   sw_pos[8];
+    __shared__ uint32_t sk[M];
+    __shared__ int      si[M];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wtot[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ int      s_cnt;
+    __shared__ int      s_eq_cnt;
+    __shared__ float    s_wv[SAMPLE_TOPK];
+    __shared__ int      s_wi[SAMPLE_TOPK];
 
     const float* pv = part_v + (size_t)b * M;
     const int*   pi = part_i + (size_t)b * M;
     for (int i = tid; i < M; i += 256) {
-        sv[i] = pv[i];
+        float v = pv[i];
+        if (!(v > -1e37f)) v = -1e37f;
+        sk[i] = f32_to_sortable_u32(v);
         si[i] = pi[i];
+    }
+    if (tid == 0) { s_prefix = 0u; s_rem = SAMPLE_TOPK; s_cnt = 0; s_eq_cnt = 0; }
+    __syncthreads();
+
+    const uint32_t T64 = block_radix_select_kth_desc(sk, M, SAMPLE_TOPK, s_hist, s_wtot, s_prefix, s_rem);
+
+    // Collect strictly > T64 and count == T64
+    for (int i = tid; i < M; i += 256) {
+        uint32_t k = sk[i];
+        if (k > T64) {
+            int pos = atomicAdd(&s_cnt, 1);
+            if (pos < SAMPLE_TOPK) {
+                float v = pv[i];
+                if (!(v > -1e37f)) v = -1e37f;
+                s_wv[pos] = v;
+                s_wi[pos] = si[i];
+            }
+        } else if (k == T64) {
+            atomicAdd(&s_eq_cnt, 1);
+        }
     }
     __syncthreads();
 
-    float* ov = out_v + (size_t)b * SAMPLE_TOPK;
-    int*   oi = out_i + (size_t)b * SAMPLE_TOPK;
-
-    for (int k = 0; k < SAMPLE_TOPK; ++k) {
-        float bv = -1e38f;
-        int   bid = SAMPLE_VOCAB_SIZE;
-        int   bpos = M;
-        for (int i = tid; i < M; i += 256) {
-            float v = sv[i];
-            int id  = si[i];
-            if (v > bv || (v == bv && id < bid)) {
-                bv = v;
-                bid = id;
-                bpos = i;
-            }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float fv = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            int   fi = __shfl_down_sync(0xFFFFFFFFu, bid, off);
-            int   fp = __shfl_down_sync(0xFFFFFFFFu, bpos, off);
-            if (fv > bv || (fv == bv && fi < bid)) {
-                bv = fv;
-                bid = fi;
-                bpos = fp;
-            }
-        }
-        if (lane == 0) {
-            sw_v[wid]   = bv;
-            sw_id[wid]  = bid;
-            sw_pos[wid] = bpos;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            float wv   = sw_v[0];
-            int   wid0 = sw_id[0];
-            int   wpos = sw_pos[0];
-            for (int w = 1; w < 8; ++w) {
-                if (sw_v[w] > wv || (sw_v[w] == wv && sw_id[w] < wid0)) {
-                    wv   = sw_v[w];
-                    wid0 = sw_id[w];
-                    wpos = sw_pos[w];
+    if (s_cnt < SAMPLE_TOPK) {
+        if (s_cnt + s_eq_cnt <= SAMPLE_TOPK) {
+            // Common case: all ties fit directly!
+            for (int i = tid; i < M; i += 256) {
+                if (sk[i] == T64) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < SAMPLE_TOPK) {
+                        float v = pv[i];
+                        if (!(v > -1e37f)) v = -1e37f;
+                        s_wv[pos] = v;
+                        s_wi[pos] = si[i];
+                    }
                 }
             }
-            ov[k] = wv;
-            oi[k] = wid0;
-            if (k == 0 && out_argmax != nullptr) out_argmax[b] = (int64_t)wid0;
-            if (wpos < M) sv[wpos] = -1e38f;
+            __syncthreads();
+        } else {
+            // Rare tie-break: pick smallest vocab IDs among sk[i] == T64
+            __shared__ int sw_id[8];
+            __shared__ int sw_pos[8];
+            const int wid = tid >> 5, lane = tid & 31;
+            int need = SAMPLE_TOPK - s_cnt;
+            for (int r = 0; r < need; ++r) {
+                int bid = SAMPLE_VOCAB_SIZE + 1, bpos = M;
+                for (int i = tid; i < M; i += 256) {
+                    if (sk[i] == T64 && si[i] < bid) { bid = si[i]; bpos = i; }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    int oi = __shfl_down_sync(0xFFFFFFFFu, bid, off);
+                    int op = __shfl_down_sync(0xFFFFFFFFu, bpos, off);
+                    if (oi < bid) { bid = oi; bpos = op; }
+                }
+                if (lane == 0) { sw_id[wid] = bid; sw_pos[wid] = bpos; }
+                __syncthreads();
+                if (tid == 0) {
+                    int wid0 = sw_id[0], wpos = sw_pos[0];
+                    for (int w = 1; w < 8; ++w) if (sw_id[w] < wid0) { wid0 = sw_id[w]; wpos = sw_pos[w]; }
+                    int dst = s_cnt++;
+                    float v = (wpos < M) ? pv[wpos] : -1e37f;
+                    if (!(v > -1e37f)) v = -1e37f;
+                    s_wv[dst] = v;
+                    s_wi[dst] = (wpos < M) ? wid0 : SAMPLE_VOCAB_SIZE;
+                    if (wpos < M) sk[wpos] = T64 ^ 1u;
+                }
+                __syncthreads();
+            }
         }
-        __syncthreads();
+    }
+
+    // Parallel 64-element Bitonic Sort descending by (val, -id) (6 stages, 21 steps, ~1 us!)
+    for (int k = 2; k <= SAMPLE_TOPK; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < SAMPLE_TOPK) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    bool asc = ((tid & k) != 0); // note: stage k==64 sorts entire 64 descending (asc==false)
+                    float va = s_wv[tid], vb = s_wv[ixj];
+                    int   ia = s_wi[tid], ib = s_wi[ixj];
+                    bool a_better = (va > vb) || (va == vb && ia < ib);
+                    bool do_swap  = asc ? a_better : (!a_better);
+                    if (do_swap) {
+                        s_wv[tid] = vb; s_wi[tid] = ib;
+                        s_wv[ixj] = va; s_wi[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < SAMPLE_TOPK) {
+        out_v[(size_t)b * SAMPLE_TOPK + tid] = s_wv[tid];
+        out_i[(size_t)b * SAMPLE_TOPK + tid] = s_wi[tid];
+        if (tid == 0 && out_argmax != nullptr) out_argmax[b] = (int64_t)s_wi[0];
     }
 }
 

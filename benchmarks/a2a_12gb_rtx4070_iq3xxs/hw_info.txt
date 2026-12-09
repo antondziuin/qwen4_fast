@@ -1,0 +1,10 @@
+name, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, clocks.max.graphics [MHz], clocks.max.memory [MHz], power.limit [W]
+NVIDIA GeForce RTX 4070, 12282 MiB, 1, 16, 3105 MHz, 10501 MHz, 200.00 W
+CPU(s):                                  32
+On-line CPU(s) list:                     0-31
+Model name:                              AMD EPYC 7F52 16-Core Processor
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-31
+               total        used        free      shared  buff/cache   available
+Mem:           251Gi       4.6Gi       111Gi        12Mi       135Gi       245Gi
+Swap:          8.0Gi       0.0Ki       8.0Gi

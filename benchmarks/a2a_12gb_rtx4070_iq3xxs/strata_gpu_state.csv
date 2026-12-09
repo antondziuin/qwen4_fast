@@ -1,0 +1,2 @@
+name, memory.used [MiB], memory.total [MiB], clocks.current.graphics [MHz], clocks.current.memory [MHz], power.draw [W], temperature.gpu
+NVIDIA GeForce RTX 4070, 11282 MiB, 12282 MiB, 2850 MHz, 10251 MHz, 48.84 W, 49

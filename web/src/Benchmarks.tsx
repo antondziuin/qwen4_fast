@@ -79,6 +79,147 @@ const QUALITY_CARDS = [
   },
 ];
 
+const STRATA_STDV1_ROWS = [
+  {
+    gpu: 'RTX 3070',
+    spec: '8 GB · 300 W · EPYC 7302P',
+    quant: 'IQ3_XXS · 32K',
+    shortQ: '154.4', shortS: '128.2', shortWin: 'q' as const, shortDelta: '+20.5%',
+    ttftQ: '0.162s', ttftS: '0.410s',
+    k4Q: '140.2', k4S: '136.1', k4Delta: '+3.0%',
+    k16Q: '142.3', k16S: '132.0', k16Delta: '+7.8%',
+    pp16Q: '2,875', pp16S: '3,210', pp16Win: 's' as const,
+    wall16Q: '9.27s', wall16S: '8.96s', wall16Win: 's' as const,
+    sanQ: '11/12', sanS: '11/12', sanWin: 'tie' as const,
+    g16Q: '176.4', g16S: '160.6', g16Delta: '+9.9%',
+    s16Q: '167.8', s16S: '149.6', s16Delta: '+12.2%',
+    log: 'benchmarks/a2a_8gb_rtx3070_iq3xxs',
+  },
+  {
+    gpu: 'RTX 4070',
+    spec: '12 GB · 200 W · EPYC 7F52',
+    quant: 'IQ3_XXS · 64K',
+    shortQ: '231.7', shortS: '217.9', shortWin: 'q' as const, shortDelta: '+6.3%',
+    ttftQ: '0.070s', ttftS: '0.209s',
+    k4Q: '209.7', k4S: '209.5', k4Delta: '+0.1%',
+    k16Q: '205.0', k16S: '192.4', k16Delta: '+6.5%',
+    pp16Q: '4,152', pp16S: '4,433', pp16Win: 's' as const,
+    wall16Q: '6.45s', wall16S: '6.33s', wall16Win: 's' as const,
+    sanQ: '10/12', sanS: '9/12', sanWin: 'q' as const,
+    g16Q: '271.1', g16S: '248.8', g16Delta: '+9.0%',
+    s16Q: '260.1', s16S: '235.8', s16Delta: '+10.3%',
+    log: 'benchmarks/a2a_12gb_rtx4070_iq3xxs',
+  },
+  {
+    gpu: 'RTX 3090',
+    spec: '24 GB · 335 W · EPYC 7532',
+    quant: 'UD-IQ4_XS · 64K',
+    shortQ: '380.6', shortS: '299.7', shortWin: 'q' as const, shortDelta: '+27.0%',
+    ttftQ: '0.029s', ttftS: '0.172s',
+    k4Q: '308.8', k4S: '246.7', k4Delta: '+25.2%',
+    k16Q: '313.9', k16S: '234.0', k16Delta: '+34.2%',
+    pp16Q: '5,675', pp16S: '4,931', pp16Win: 'q' as const,
+    wall16Q: '4.54s', wall16S: '5.46s', wall16Win: 'q' as const,
+    sanQ: '10/12', sanS: '11/12', sanWin: 's' as const,
+    g16Q: '428.0', g16S: '313.5', g16Delta: '+36.5%',
+    s16Q: '416.9', s16S: '296.5', s16Delta: '+40.6%',
+    log: 'benchmarks/a2a_rtx3090_ud_iq4xs',
+  },
+  {
+    gpu: 'RTX 4090',
+    spec: '24 GB · 300 W · EPYC 9654',
+    quant: 'UD-IQ4_XS · 64K',
+    shortQ: '446.8', shortS: '399.2', shortWin: 'q' as const, shortDelta: '+11.9%',
+    ttftQ: '0.019s', ttftS: '0.100s',
+    k4Q: '362.9', k4S: '337.5', k4Delta: '+7.5%',
+    k16Q: '368.9', k16S: '342.3', k16Delta: '+7.8%',
+    pp16Q: '11,273', pp16S: '9,209', pp16Win: 'q' as const,
+    wall16Q: '2.84s', wall16S: '3.28s', wall16Win: 'q' as const,
+    sanQ: '11/12', sanS: '11/12', sanWin: 'tie' as const,
+    g16Q: '524.7', g16S: '453.9', g16Delta: '+15.6%',
+    s16Q: '497.1', s16S: '419.6', s16Delta: '+18.5%',
+    log: 'benchmarks/a2a_rtx4090_ud_iq4xs',
+  },
+  {
+    gpu: 'RTX 5090',
+    spec: '32 GB · 450 W · EPYC 7C13',
+    quant: 'UD-IQ4_XS · 64K',
+    shortQ: '495.7', shortS: '496.1', shortWin: 's' as const, shortDelta: '-0.1%',
+    ttftQ: '0.016s', ttftS: '0.183s',
+    k4Q: '469.7', k4S: '443.6', k4Delta: '+5.9%',
+    k16Q: '443.2', k16S: '424.6', k16Delta: '+4.4%',
+    pp16Q: '14,808', pp16S: '11,539', pp16Win: 'q' as const,
+    wall16Q: '2.26s', wall16S: '2.64s', wall16Win: 'q' as const,
+    sanQ: '11/12', sanS: '11/12', sanWin: 'tie' as const,
+    g16Q: '589.7', g16S: '570.2', g16Delta: '+3.4%',
+    s16Q: '565.4', s16S: '525.4', s16Delta: '+7.6%',
+    log: 'benchmarks/a2a_rtx5090_ud_iq4xs',
+  },
+] as const;
+
+const H2H_ACC_ROWS = [
+  {
+    bench: 'HumanEval-164 (no-think)',
+    hw: 'RTX 4070 12 GB · IQ3_XXS',
+    qScore: '150/164 (91.46%)', qSpeed: '464.8 t/s · 80.2s',
+    sScore: '150/164 (91.46%)', sSpeed: '368.5 t/s · 124.1s',
+    accWin: 'tie' as const, speedWin: 'q' as const,
+    note: 'Exact 0.00% tie · 1.55× faster (-35.4% wall)',
+  },
+  {
+    bench: 'HumanEval-164 (no-think)',
+    hw: 'RTX 5090 450 W · UD-IQ4_XS',
+    qScore: '150/164 (91.46%)', qSpeed: '1,368.9 t/s · 26.0s',
+    sScore: '151/164 (92.07%)', sSpeed: '855.3 t/s · 57.1s',
+    accWin: 's' as const, speedWin: 'q' as const,
+    note: '-0.61% (1 prob) · 2.20× faster (-54.5% wall)',
+  },
+  {
+    bench: 'GSM8K-200 (no-think)',
+    hw: 'RTX 5090 450 W · UD-IQ4_XS',
+    qScore: '192/200 (96.00%)', qSpeed: '711.0 t/s · 66.5s',
+    sScore: '193/200 (96.50%)', sSpeed: '680.6 t/s · 91.9s',
+    accWin: 's' as const, speedWin: 'q' as const,
+    note: '-0.50% (1 prob) · 1.38× faster (-27.6% wall)',
+  },
+  {
+    bench: 'LiveCodeBench v6 (175, low)*',
+    hw: 'RTX 5090 400 W* · UD-IQ4_XS',
+    qScore: '85/175 (48.57%)', qSpeed: '525.4 t/s · 1,336.0s',
+    sScore: '86/175 (49.14%)', sSpeed: '547.9 t/s · 1,231.0s',
+    accWin: 's' as const, speedWin: 's' as const,
+    note: '-0.57% (1 prob; Med 27/52 vs 25/52) · +8.5% wall (67 vs 12 8K caps)',
+  },
+  {
+    bench: 'BFCL v3 (1,240 tools, low)*',
+    hw: 'RTX 5090 400 W* · UD-IQ4_XS',
+    qScore: '1,060/1,240 (85.48%)', qSpeed: '529.2 t/s · 423.0s',
+    sScore: '1,064/1,240 (85.81%)', sSpeed: '487.8 t/s · 529.9s',
+    accWin: 's' as const, speedWin: 'q' as const,
+    note: '-0.33% (4 cases) · 1.25× faster (-20.2% wall)',
+  },
+  {
+    bench: '10,240-tok Feature Build*',
+    hw: 'RTX 5090 400 W* · UD-IQ4_XS',
+    qScore: '17.15s (22.0 GiB)', qSpeed: '13,026 ptok',
+    sScore: '17.19s (21.2 GiB)', sSpeed: '13,055 ptok',
+    accWin: 'q' as const, speedWin: 'q' as const,
+    note: 'Dead heat (-0.2% wall) · 13,026 vs 13,055 ptok template diff',
+  },
+] as const;
+
+const BASALT_ROWS = [
+  { metric: '16P Cold Greedy (micro / macro)', basalt: '727.5 / 789.1 t/s', fp4: '669.3 / 733.2 t/s', fp6: '634.3 / 681.2 t/s', win: 'b' as const },
+  { metric: '16P Cold Sample (micro / macro)', basalt: '708.9 / 760.5 t/s', fp4: '626.7 / 687.0 t/s', fp6: '599.0 / 643.6 t/s', win: 'b' as const },
+  { metric: '16P Greedy Edit / Sample Edit', basalt: '1,092.6 / 1,093.5', fp4: '1,186.1 (+8.6%) / 1,080.5', fp6: '971.5 / 947.4', win: 'split' as const },
+  { metric: 'standard-v1 Short (dec / TTFT / total)', basalt: '574.4 / 0.119s / 1.01s', fp4: '562.7 / 0.022s (5.4×) / 0.93s', fp6: '559.9 / 0.022s / 0.94s', win: 'split' as const },
+  { metric: 'standard-v1 4K (dec / pp / total)', basalt: '588.5 / 32,784 / 0.99s', fp4: '396.5 / 16,046 / 1.54s', fp6: '414.3 / 15,014 / 1.50s', win: 'b' as const },
+  { metric: 'standard-v1 16K (dec / pp / total)', basalt: '526.0 / 37,088 / 1.42s', fp4: '403.0 / 15,004 / 2.36s', fp6: '439.2 / 14,136 / 2.32s', win: 'b' as const },
+  { metric: 'standard-v1 Sanity', basalt: '9/12', fp4: '9/12', fp6: '10/12', win: 'fp6' as const },
+  { metric: '10,240-tok Feature Build (13K prompt)', basalt: '12.14s (21.0 GiB)', fp4: '15.45s (25.9 GiB)', fp6: '16.59s (26.6 GiB)', win: 'b' as const },
+  { metric: 'Idle Server VRAM', basalt: '20.8 GiB (21,256 MiB)', fp4: '25.9 GiB (26,550 MiB)', fp6: '26.6 GiB (27,200 MiB)', win: 'b' as const },
+] as const;
+
 export default function Benchmarks({
   uniqueGpuCount,
   jumpToMetal,
@@ -111,6 +252,208 @@ export default function Benchmarks({
           </div>
         ))}
       </div>
+
+      <section className="block" id="a2a-strata">
+        <div className="block-head">
+          <h2>5-Card Apples-to-Apples vs Official Strata v0.2.29</h2>
+          <span className="block-kicker mono">Same Quant · Same Machine · 0-Diff Audited</span>
+        </div>
+        <p className="block-sub">
+          Identical physical hardware, quantization tier (<span className="mono">IQ3_XXS</span> on 8/12 GB,{' '}
+          <span className="mono">UD-IQ4_XS</span> on 24/32 GB), context window (<span className="mono">32K</span> /{' '}
+          <span className="mono">64K</span>), and INT8 KV cache. <span className="mono">qwen4_fast_iq</span> ran{' '}
+          <span className="mono">--mode hybrid</span> (DFlash2 <span className="mono">df_vocab=98304</span>,{' '}
+          <span className="mono">df_conf=0.0</span> + SamLookup burst verify up to <span className="mono">T=128</span> /{' '}
+          <span className="mono">T=8</span>); Strata v0.2.29 (engine 0.1.77) ran official{' '}
+          <span className="mono">--draft dflash2 --draft-fallback none --spec 6 --draft-conf 0.35</span> (
+          <span className="mono">106,299</span> vocab) with all default per-arch speed switches ON.
+        </p>
+
+        <TableWrap label="5-Card Apples-to-Apples vs Strata v0.2.29">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>GPU (Power · CPU)</th>
+                <th>Quant &amp; Ctx</th>
+                <th className="num">std-v1 Short</th>
+                <th className="num">Short TTFT</th>
+                <th className="num">std-v1 4K</th>
+                <th className="num">std-v1 16K</th>
+                <th className="num">16K Wall</th>
+                <th className="num">16P Greedy</th>
+                <th className="num">16P Sample</th>
+                <th className="num">Sanity</th>
+                <th className="num">Logs</th>
+              </tr>
+            </thead>
+            <tbody>
+              {STRATA_STDV1_ROWS.map((r) => (
+                <tr key={r.gpu}>
+                  <td className="dev">
+                    <span className="dev-name">{r.gpu}</span> <span className="muted mono">{r.spec}</span>
+                  </td>
+                  <td className="mono">{r.quant}</td>
+                  <td className="num mono">
+                    <span className={r.shortWin === 'q' ? 'v hi strong' : 'v'}>{r.shortQ}</span>
+                    <span className="u">
+                      vs <span className={r.shortWin === 's' ? 'strong' : ''}>{r.shortS}</span> ({r.shortDelta})
+                    </span>
+                  </td>
+                  <td className="num mono">
+                    <span className="v hi strong">{r.ttftQ}</span>
+                    <span className="u">vs {r.ttftS}</span>
+                  </td>
+                  <td className="num mono">
+                    <span className="v hi strong">{r.k4Q}</span>
+                    <span className="u">vs {r.k4S} ({r.k4Delta})</span>
+                  </td>
+                  <td className="num mono">
+                    <span className="v hi strong">{r.k16Q}</span>
+                    <span className="u">vs {r.k16S} ({r.k16Delta})</span>
+                  </td>
+                  <td className="num mono">
+                    <span className={r.wall16Win === 'q' ? 'v hi strong' : 'v'}>{r.wall16Q}</span>
+                    <span className="u">
+                      vs <span className={r.wall16Win === 's' ? 'strong' : ''}>{r.wall16S}</span>
+                    </span>
+                  </td>
+                  <td className="num mono">
+                    <span className="v hi strong">{r.g16Q}</span>
+                    <span className="u">vs {r.g16S} ({r.g16Delta})</span>
+                  </td>
+                  <td className="num mono">
+                    <span className="v hi strong">{r.s16Q}</span>
+                    <span className="u">vs {r.s16S} ({r.s16Delta})</span>
+                  </td>
+                  <td className="num mono">
+                    <span className={r.sanWin === 'q' ? 'v hi strong' : 'v'}>{r.sanQ}</span>
+                    <span className="u">
+                      vs <span className={r.sanWin === 's' ? 'strong' : ''}>{r.sanS}</span>
+                    </span>
+                  </td>
+                  <td className="num">
+                    <a
+                      className="log-link"
+                      href={`${data.repoUrl}/tree/main/${r.log}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label={`${r.gpu} A2A receipts`}
+                      title="Raw A2A receipts"
+                    >
+                      ↗
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
+
+        <TableWrap label="Head-to-Head Accuracy vs Strata v0.2.29">
+          <table className="table table-compact" style={{ marginTop: '1rem' }}>
+            <thead>
+              <tr>
+                <th>Head-to-Head Quality (temp=0.0)</th>
+                <th>Hardware &amp; Quant</th>
+                <th className="num">qwen4_fast_iq</th>
+                <th className="num">Strata v0.2.29</th>
+                <th>Accuracy Δ &amp; Wall-Clock</th>
+              </tr>
+            </thead>
+            <tbody>
+              {H2H_ACC_ROWS.map((r) => (
+                <tr key={r.bench + r.hw}>
+                  <td className="dev">{r.bench}</td>
+                  <td className="mono muted">{r.hw}</td>
+                  <td className="num mono">
+                    <span className={r.accWin === 'q' ? 'v hi strong' : 'v'}>{r.qScore}</span>
+                    <span className={r.speedWin === 'q' ? 'u hi' : 'u'}>{r.qSpeed}</span>
+                  </td>
+                  <td className="num mono">
+                    <span className={r.accWin === 's' ? 'v strong' : 'v'}>{r.sScore}</span>
+                    <span className={r.speedWin === 's' ? 'u strong' : 'u'}>{r.sSpeed}</span>
+                  </td>
+                  <td className="mono">{r.note}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
+
+        <p className="foot">
+          Byte-identical Shard 1 SHA-256 verified on 3070/4070 (<span className="mono">6c9edd5ee7913f23</span>) and
+          4090/5090 (<span className="mono">513d029c8c267ee0</span>); 3090 ran Unsloth{' '}
+          <span className="mono">UD-IQ4_XS</span> (separate <span className="mono">qwen4_shard1_sha256.txt</span> not
+          saved). All 5 cards passed <span className="mono">128/128 (0-DIFF)</span> Gate A parity (<span className="mono">4/4</span>{' '}
+          post-fix on 4090/5090), tied <span className="mono">53/60</span> on <span className="mono">standard-v1</span>{' '}
+          sanity (<span className="mono">20/20</span> tool calls on both), and tokenized{' '}
+          <span className="mono">standard-v1</span> identically (<span className="mono">48 / 4,064 / 16,358</span>).
+          Disclosures: Strata enabled non-bit-exact <span className="mono">ADAPT_FETCH</span> on ≤16 GB cards,{' '}
+          <span className="mono">--kv-resident 16384</span> (4070) / <span className="mono">32768</span> (4090), and
+          logged <span className="mono">RLIMIT_MEMLOCK=0</span> on container hosts (up to 6% PLE-lock delta). *LCB v6,
+          BFCL v3, and 10K Feature Build ran on the earlier 400 W 5090 host. Full disclosures &amp;{' '}
+          <span className="mono">cuobjdump</span> spill audit:{' '}
+          <ExtLink href={`${data.repoUrl}/blob/main/docs/BENCHMARKS.md#2-5-card-apples-to-apples-vs-strata-v0229--blackwell-basalt-v072-v031`}>
+            docs/BENCHMARKS.md ↗
+          </ExtLink>
+          .
+        </p>
+      </section>
+
+      <section className="block" id="a2a-basalt">
+        <div className="block-head">
+          <h2>Blackwell-Only Comparison: Basalt v0.7.2 vs qwen4_fast</h2>
+          <span className="block-kicker mono">RTX 5090 32 GB · 575 W · Honest Receipt</span>
+        </div>
+        <p className="block-sub">
+          Measured on the exact same RTX 5090 (575 W, Ryzen 9 7945HX, PCIe Gen5 x16, CUDA 13.0 /{' '}
+          <span className="mono">V13.0.88</span>). Basalt v0.7.2 ran <span className="mono">NVFP4</span> (
+          <span className="mono">kv=int8</span>, <span className="mono">spec=8</span>, <span className="mono">10.7 GiB</span>{' '}
+          PLE, <span className="mono">19.1 GiB</span> CUDA weights); <span className="mono">qwen4_fast</span> ran{' '}
+          <span className="mono">sm_120a</span> <span className="mono">--mode hybrid --kv fp8</span> (
+          <span className="mono">19.07 GiB</span> FP8 PLE, <span className="mono">22.44 GiB</span> trunk+DFlash2 GPU
+          weights).{' '}
+          <ExtLink href={`${data.repoUrl}/tree/main/benchmarks/a2a_rtx5090_nvfp4_vs_basalt`}>
+            Raw receipts ↗
+          </ExtLink>
+        </p>
+        <TableWrap label="RTX 5090 Basalt v0.7.2 vs qwen4_fast NVFP4/MXFP6">
+          <table className="table table-compact">
+            <thead>
+              <tr>
+                <th>Metric (RTX 5090 575 W)</th>
+                <th className="num">Basalt v0.7.2 (NVFP4)</th>
+                <th className="num">qwen4_fast --fp4</th>
+                <th className="num">qwen4_fast --fp6 (BF16 lm_head)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {BASALT_ROWS.map((r) => (
+                <tr key={r.metric}>
+                  <td className="dev">{r.metric}</td>
+                  <td className={`num mono${r.win === 'b' ? ' strong' : ''}`}>{r.basalt}</td>
+                  <td className={`num mono${r.win === 'split' ? ' hi' : ''}`}>{r.fp4}</td>
+                  <td className={`num mono${r.win === 'fp6' ? ' hi strong' : ''}`}>{r.fp6}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
+        <p className="foot">
+          Honest summary: Basalt v0.7.2 wins Blackwell-only NVFP4 35K prefill, overall 5090 NVFP4 decode (
+          <span className="mono">708.9–727.5</span> vs <span className="mono">626.7–669.3 tok/s</span>), sample Edit (
+          <span className="mono">1,093.5</span> vs <span className="mono">1,080.5</span>), 10K generation (
+          <span className="mono">12.14s</span> vs <span className="mono">15.45s</span>), and lower VRAM (
+          <span className="mono">20.8</span> vs <span className="mono">25.9 GiB</span> idle).{' '}
+          <span className="mono">qwen4_fast</span> leads on short-prompt TTFT (<span className="mono">0.022s</span> vs{' '}
+          <span className="mono">0.119s</span>, <span className="mono">5.4×</span> faster) and short total latency (
+          <span className="mono">0.93s</span> vs <span className="mono">1.01s</span>), greedy Edit (
+          <span className="mono">+8.6%</span>), <span className="mono">--fp6</span> sanity (
+          <span className="mono">10/12</span> vs <span className="mono">9/12</span>) &amp; exact BF16{' '}
+          <span className="mono">lm_head</span>, and cross-generation Ampere/Ada/Hopper/Blackwell + Apple Silicon Metal
+          3.1 support.
+        </p>
+      </section>
 
       <section className="block">
         <div className="block-head">
@@ -232,7 +575,7 @@ export default function Benchmarks({
                 <td className="num mono hi">PASS</td>
               </tr>
               <tr>
-                <td className="dev mono">GSQ-RCO-IQ3_XXS (12–48 GB / Mac)</td>
+                <td className="dev mono">GSQ-RCO-IQ3_XXS (8–48 GB / Mac)</td>
                 <td className="num mono muted">
                   <NA />
                 </td>
@@ -279,8 +622,11 @@ export default function Benchmarks({
           <span className="block-kicker mono">lower = closer</span>
         </div>
         <p className="block-sub">
-          Reference: <span className="mono">Qwen/Qwen4-35B-A3B</span> BF16 logits. Lower KLD and higher Top-k
-          agreement mean closer to BF16. <ExtLink href={`${data.repoUrl}/blob/main/${KLD_RECEIPT}`}>Raw JSON receipt ↗</ExtLink>
+          Standalone <span className="mono">qwen4_fast</span> fidelity vs{' '}
+          <span className="mono">Qwen/Qwen4-35B-A3B</span> BF16 logits (<span className="mono">UD-IQ4_XS</span>,{' '}
+          <span className="mono">--fp4</span>, and Strata engine KLD not measured in this file). Lower KLD and higher
+          Top-k agreement mean closer to BF16.{' '}
+          <ExtLink href={`${data.repoUrl}/blob/main/${KLD_RECEIPT}`}>Raw JSON receipt ↗</ExtLink>
         </p>
 
         <div className="kld-grid">

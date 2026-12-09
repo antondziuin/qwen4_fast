@@ -1,0 +1,18 @@
+name, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, clocks.max.graphics [MHz], clocks.max.memory [MHz], power.limit [W], driver_version
+NVIDIA GeForce RTX 5090, 32607 MiB, 4, 16, 3090 MHz, 14001 MHz, 450.00 W, 595.71.05
+CPU(s):                                  256
+On-line CPU(s) list:                     0-255
+Model name:                              AMD EPYC 7C13 64-Core Processor
+NUMA node(s):                            2
+NUMA node0 CPU(s):                       0-63,128-191
+NUMA node1 CPU(s):                       64-127,192-255
+               total        used        free      shared  buff/cache   available
+Mem:           1.0Ti       208Gi       305Gi       154Mi       494Gi       792Gi
+Swap:             0B          0B          0B
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Jan_15_19:20:09_PST_2025
+Cuda compilation tools, release 12.8, V12.8.61
+Build cuda_12.8.r12.8/compiler.35404655_0
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+VERSION_ID="22.04"

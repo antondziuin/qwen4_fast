@@ -1,0 +1,106 @@
+--- ptxas spill stores/loads (>0) ---
+ptxas info    : Function properties for _ZN4q4iq21k_moe_down_s8tc_pf_wlILi16EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq24k_moe_gu_silu_s8tc_pf_wlILi22EEEvPKPKhPKiS6_S6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    8 bytes stack frame, 4 bytes spill stores, 12 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq24k_moe_gu_silu_s8tc_pf_wlILi18EEEvPKPKhPKiS6_S6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    16 bytes stack frame, 24 bytes spill stores, 32 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq18k_moe_down_groupedILi22EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq18k_moe_down_groupedILi21EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq18k_moe_down_groupedILi20EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq18k_moe_down_groupedILi8EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq21k_moe_down_s8tc_stileILi21EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfm
+    8 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_moe_gu_silu_q8_pfILi16EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_moe_gu_silu_q8_pfILi18EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    16 bytes stack frame, 12 bytes spill stores, 12 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_moe_gu_silu_q8_pfILi23EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_moe_gu_silu_q8_pfILi20EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_moe_gu_silu_q8_pfILi2EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    16 bytes stack frame, 20 bytes spill stores, 28 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_moe_gu_silu_q8_pfILi8EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq14k_ggml_mmvq_32ILi13ELi8ELb0EEEvPKhPKNS_10block_q8_1EPviimi
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq14k_ggml_mmvq_32ILi13ELi8ELb1EEEvPKhPKNS_10block_q8_1EPviimi
+    8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads
+--
+ptxas info    : Function properties for _ZN4q4iq19k_gdn_recurrence_iqEPK13__nv_bfloat16PKfS4_S4_S4_PfS5_PS0_i
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+--- cuobjdump LOCAL>0 ---
+ZERO_LOCAL_OK_SM120
+--- cuobjdump STACK>0 ---
+ Function _ZN4q4iq21k_moe_down_s8tc_pf_wlILi16EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm:
+  REG:48 STACK:8 SHARED:19968 LOCAL:0 CONSTANT[0]:992 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq24k_moe_gu_silu_s8tc_pf_wlILi22EEEvPKPKhPKiS6_S6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:80 STACK:8 SHARED:21120 LOCAL:0 CONSTANT[0]:976 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq24k_moe_gu_silu_s8tc_pf_wlILi18EEEvPKPKhPKiS6_S6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:64 STACK:16 SHARED:19968 LOCAL:0 CONSTANT[0]:976 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq18k_moe_down_groupedILi22EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm:
+  REG:40 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq18k_moe_down_groupedILi21EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm:
+  REG:40 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq18k_moe_down_groupedILi20EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm:
+  REG:40 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq18k_moe_down_groupedILi8EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm:
+  REG:40 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq21k_moe_down_s8tc_stileILi21EEEvPKPKhPKiS6_S6_S6_S6_PKfPKNS_10block_q8_1EPfm:
+  REG:56 STACK:8 SHARED:1120 LOCAL:0 CONSTANT[0]:976 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi16EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:128 STACK:8 SHARED:20480 LOCAL:0 CONSTANT[0]:968 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi18EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:128 STACK:16 SHARED:20480 LOCAL:0 CONSTANT[0]:968 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi23EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:128 STACK:8 SHARED:20480 LOCAL:0 CONSTANT[0]:968 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi20EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:128 STACK:8 SHARED:20480 LOCAL:0 CONSTANT[0]:968 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi2EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:64 STACK:16 SHARED:20480 LOCAL:0 CONSTANT[0]:968 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq19k_moe_gu_silu_q8_pfILi8EEEvPKPKhPKiS6_S6_S6_PKNS_10block_q8_1EPS7_mm:
+  REG:128 STACK:8 SHARED:20480 LOCAL:0 CONSTANT[0]:968 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq21k_dequant_mat_to_halfILi16EEEvPKhP6__halfiim:
+  REG:24 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq21k_dequant_mat_to_halfILi17EEEvPKhP6__halfiim:
+  REG:24 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq21k_dequant_mat_to_halfILi22EEEvPKhP6__halfiim:
+  REG:25 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq14k_ggml_mmvq_32ILi13ELi8ELb0EEEvPKhPKNS_10block_q8_1EPviimi:
+  REG:48 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:940 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN4q4iq14k_ggml_mmvq_32ILi13ELi8ELb1EEEvPKhPKNS_10block_q8_1EPviimi:
+  REG:48 STACK:8 SHARED:0 LOCAL:0 CONSTANT[0]:940 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN4q4iq19k_gdn_recurrence_iqEPK13__nv_bfloat16PKfS4_S4_S4_PfS5_PS0_i:
+  REG:48 STACK:16 SHARED:9536 LOCAL:0 CONSTANT[0]:964 TEXTURE:0 SURFACE:0 SAMPLER:0

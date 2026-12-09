@@ -231,8 +231,11 @@ $CcMinor = [int]($CcRaw -split "\.")[1]
 $SmNum   = "$CcMajor$CcMinor"
 
 Write-Host "  Device : $GpuName ($VramMb MiB VRAM, sm_$SmNum)" -ForegroundColor Cyan
+if ($VramMb -lt 7000) {
+    throw "Qwen4-35B-A3B requires at least 8 GB NVIDIA VRAM (detected $VramMb MiB on $GpuName)."
+}
 if ($VramMb -lt 11000) {
-    throw "Qwen4-35B-A3B requires at least 12 GB NVIDIA VRAM (detected $VramMb MiB on $GpuName). 8 GB GPUs force >50% of MoE experts to stream over PCIe from system RAM and are not a fast tier."
+    Write-Host "  8 GB GPU tier detected ($VramMb MiB): hot-VRAM/cold-UVA IQ3_XXS + 32K INT8 KV (32 GB+ system RAM recommended)." -ForegroundColor Yellow
 }
 
 if ($CcMajor -ge 12 -and $VramMb -ge 28000) {

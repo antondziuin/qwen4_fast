@@ -1,0 +1,17 @@
+name, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, clocks.max.graphics [MHz], clocks.max.memory [MHz], power.limit [W], driver_version
+NVIDIA GeForce RTX 4090, 24564 MiB, 1, 16, 3105 MHz, 10501 MHz, 300.00 W, 610.57.04
+CPU(s):                             32
+On-line CPU(s) list:                0-31
+Model name:                         AMD EPYC 9654 96-Core Processor
+NUMA node(s):                       1
+NUMA node0 CPU(s):                  0-31
+               total        used        free      shared  buff/cache   available
+Mem:           108Gi       3.0Gi       5.7Gi       5.0Mi        99Gi       103Gi
+Swap:             0B          0B          0B
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Jan_15_19:20:09_PST_2025
+Cuda compilation tools, release 12.8, V12.8.61
+Build cuda_12.8.r12.8/compiler.35404655_0
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+VERSION_ID="22.04"

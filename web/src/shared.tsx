@@ -84,11 +84,13 @@ export function fmtQuantShort(raw: string): string {
 
 export function fmtMaxCtxShort(gpu: GpuBenchmark): string {
   if (gpu.category === 'apple_silicon') return gpu.vramGb >= 24 ? 'Up to 64K ctx' : '16K ctx (64K on 24 GB+)';
+  if (gpu.vramGb <= 8) return '32K ctx (INT8 KV)';
   return gpu.vramGb >= 24 ? 'Up to 1M ctx' : 'Up to 256K ctx';
 }
 
 export function fmtMaxCtxDetail(gpu: GpuBenchmark): string {
   if (gpu.category === 'apple_silicon') return '16K–64K (INT8 KV)';
+  if (gpu.vramGb <= 8) return '32K (INT8 KV · hybrid AVX2/PCIe)';
   if (gpu.track === 'nvfp4') return '1M (64K BF16 · 512K FP8 · 1M INT4)';
   if (gpu.vramGb >= 24) return '1M (64K BF16 · 1M INT4)';
   return 'Up to 256K';

@@ -29,6 +29,11 @@ DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.
 
 
 def load_tokenizer(path=MODEL_DIR):
+    p = Path(path)
+    if (p / "tokenizer.json").is_file() and (p / "chat_template.jinja").is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from serve import LightweightQwen4Tokenizer
+        return LightweightQwen4Tokenizer(p)
     from transformers import AutoTokenizer
     return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
 
@@ -429,6 +434,10 @@ def main():
     MODEL_DIR = args.tokenizer
 
     CONFIG_MAP = {
+        "UD_IQ4_3090": ["--model", "/root/models/qwen4_ud_iq4xs.q4iq",
+                        "--ple-gguf", "/root/hf_models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+                        "--dflash", "/root/models/dflash2_q4.q4iq",
+                        "--max-seq", "65536", "--kv", "int8"],
         "IQ3_3090":  ["--model", "/root/models/qwen4_iq.q4iq",
                       "--ple-gguf", "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
                       "--dflash", "/root/models/dflash2_q4.q4iq",

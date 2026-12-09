@@ -44,11 +44,15 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ---
 
 <p align="center">
+  <img src="../../assets/qwen4_fast_a2a_strata.gif" alt="5 张消费级显卡同量化同机实测对比 Strata v0.2.29" width="100%" />
+</p>
+
+<p align="center">
   <img src="../../assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B 消费级显卡解码速度对比 llama.cpp" width="100%" />
 </p>
 
 <p align="center">
-  <img src="../../web/public/demos/local_chat_ui.png" alt="qwen4_fast 内置本地浏览器聊天界面" width="100%" />
+  <img src="../../web/public/demos/chat_ui_artifact_split.png" alt="qwen4_fast 内置本地浏览器聊天界面" width="100%" />
 </p>
 
 ---

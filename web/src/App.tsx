@@ -178,7 +178,7 @@ export default function App() {
                   <p>
                     Mixed precision (<span className="mono">Q6_K</span> <span className="mono">lm_head</span>,
                     89.0–92.7% HE / 98.0% GSM8K, Mean KLD 0.1835) so all 10,240 experts fit in 16 GB VRAM and stay
-                    apples-to-apples across 12–48 GB GPUs. <span className="mono">qwen4_fast_iq</span> also natively
+                    apples-to-apples across 8–48 GB GPUs. <span className="mono">qwen4_fast_iq</span> also natively
                     supports <span className="mono">IQ4_XS</span>, <span className="mono">Q4_K</span>,{' '}
                     <span className="mono">Q6_K</span>, and <span className="mono">Q8_0</span> GGUFs via{' '}
                     <span className="mono">tools/pack_gguf_iq.py</span> on 24–48 GB GPUs; Unsloth UD-Q4_K_M has the

@@ -1,0 +1,76 @@
+--- ptxas spill stores/loads (>0) ---
+ptxas info    : Function properties for _ZN2q429k_qsa_splitkv_stage1_fp8tc_v2ILi2ELi8EEEvPK13__nv_bfloat16PKvS5_S5_S5_PKfPfP6float2PKiiif
+    216 bytes stack frame, 252 bytes spill stores, 232 bytes spill loads
+--
+ptxas info    : Function properties for _ZN2q429k_qsa_splitkv_stage1_fp8tc_v2ILi1ELi8EEEvPK13__nv_bfloat16PKvS5_S5_S5_PKfPfP6float2PKiiif
+    32 bytes stack frame, 104 bytes spill stores, 40 bytes spill loads
+--
+ptxas info    : Function properties for _ZN2q429k_qsa_splitkv_stage1_fp8tc_v2ILi2ELi1EEEvPK13__nv_bfloat16PKvS5_S5_S5_PKfPfP6float2PKiiif
+    24 bytes stack frame, 28 bytes spill stores, 20 bytes spill loads
+--
+ptxas info    : Function properties for _ZN2q426k_pf_qsa_attn_fp8tc_sparseILi2EEEvPK13__nv_bfloat16S3_PKvS5_S5_S5_PKiPKtS7_PS1_iiiPhSB_
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+--
+ptxas info    : Function properties for _ZN2q426k_pf_qsa_attn_fp8tc_sparseILi1EEEvPK13__nv_bfloat16S3_PKvS5_S5_S5_PKiPKtS7_PS1_iiiPhSB_
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+--- cuobjdump LOCAL>0 ---
+ZERO_LOCAL_OK_SM120A_ENGINE
+--- cuobjdump STACK>0 ---
+ Function _ZN2q429k_qsa_splitkv_stage1_fp8tc_v2ILi2ELi8EEEvPK13__nv_bfloat16PKvS5_S5_S5_PKfPfP6float2PKiiif:
+  REG:128 STACK:216 SHARED:24064 LOCAL:0 CONSTANT[0]:980 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q429k_qsa_splitkv_stage1_fp8tc_v2ILi1ELi8EEEvPK13__nv_bfloat16PKvS5_S5_S5_PKfPfP6float2PKiiif:
+  REG:128 STACK:32 SHARED:24064 LOCAL:0 CONSTANT[0]:980 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q429k_qsa_splitkv_stage1_fp8tc_v2ILi2ELi1EEEvPK13__nv_bfloat16PKvS5_S5_S5_PKfPfP6float2PKiiif:
+  REG:168 STACK:24 SHARED:15392 LOCAL:0 CONSTANT[0]:980 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q424k_moe_topk_and_pack_fastILb0EEEvPfPNS_11MoeWorklistEiS1_PKf:
+  REG:48 STACK:112 SHARED:3360 LOCAL:0 CONSTANT[0]:936 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q429k_qsa_qknorm_rope_kvappend_v2ILi2EEEvPK13__nv_bfloat16S3_S3_PS1_S4_PvS5_S5_S5_PKiii:
+  REG:40 STACK:48 SHARED:2080 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q429k_qsa_qknorm_rope_kvappend_v2ILi1EEEvPK13__nv_bfloat16S3_S3_PS1_S4_PvS5_S5_S5_PKiii:
+  REG:40 STACK:48 SHARED:2112 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q429k_qsa_qknorm_rope_kvappend_v2ILi0EEEvPK13__nv_bfloat16S3_S3_PS1_S4_PvS5_S5_S5_PKiii:
+  REG:38 STACK:48 SHARED:2080 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q426k_pf_qsa_attn_fp8tc_sparseILi2EEEvPK13__nv_bfloat16S3_PKvS5_S5_S5_PKiPKtS7_PS1_iiiPhSB_:
+  REG:128 STACK:16 SHARED:42016 LOCAL:0 CONSTANT[0]:1008 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q426k_pf_qsa_attn_fp8tc_sparseILi1EEEvPK13__nv_bfloat16S3_PKvS5_S5_S5_PKiPKtS7_PS1_iiiPhSB_:
+  REG:128 STACK:8 SHARED:42016 LOCAL:0 CONSTANT[0]:1008 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q428k_qsa_idx_norm_rope_compressEPK13__nv_bfloat16S2_S2_S2_PhPfS3_S4_PS0_PiS6_PKiii:
+  REG:40 STACK:48 SHARED:1552 LOCAL:0 CONSTANT[0]:1000 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q425k_moe_topk_and_pack_part8EPKfPNS_11MoeWorklistEi:
+  REG:52 STACK:128 SHARED:3392 LOCAL:0 CONSTANT[0]:916 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q431k_tc_dflash_lmhead_nvfp4_ldg128EPKhS1_PKfS1_S1_S3_PfPiiPKiS7_:
+  REG:70 STACK:64 SHARED:16256 LOCAL:0 CONSTANT[0]:984 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q441k_dflash_lmhead_topk16_stage1_nvfp4_hfma2EPK13__nv_bfloat16PKhS4_PKfPfPi:
+  REG:255 STACK:512 SHARED:33504 LOCAL:0 CONSTANT[0]:944 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q438k_tc_dflash_lmhead_topk16_stage1_nvfp4EPK13__nv_bfloat16PKhS4_PKfPfPi:
+  REG:48 STACK:64 SHARED:16300 LOCAL:0 CONSTANT[0]:944 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q436k_tc_dflash_lmhead_topk16_stage1_fp8EPK13__nv_bfloat16PKhPKfPfPi:
+  REG:44 STACK:64 SHARED:36864 LOCAL:0 CONSTANT[0]:936 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q433k_dflash_lmhead_topk16_stage1_fp8EPK13__nv_bfloat16PKhPKfPfPi:
+  REG:66 STACK:512 SHARED:4832 LOCAL:0 CONSTANT[0]:936 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q426k_dflash_block_qknorm_ropeEPK13__nv_bfloat16S2_S2_PS0_S3_S3_PKiPKf:
+  REG:38 STACK:48 SHARED:1552 LOCAL:0 CONSTANT[0]:960 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q421k_dflash_ctx_kv_storeEPK13__nv_bfloat16S2_PS0_S3_PKiPKf:
+  REG:38 STACK:48 SHARED:1552 LOCAL:0 CONSTANT[0]:944 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q429k_gdn_conv_state_commit_all30EPKP13__nv_bfloat16S3_i:
+  REG:36 STACK:24 SHARED:0 LOCAL:0 CONSTANT[0]:916 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q423k_gdn_conv_state_commitEPK13__nv_bfloat16S2_PS0_i:
+  REG:32 STACK:24 SHARED:0 LOCAL:0 CONSTANT[0]:924 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q417k_gdn_conv1d_siluEP13__nv_bfloat16PKS0_S1_S1_S1_iiS1_PKf:
+  REG:40 STACK:80 SHARED:0 LOCAL:0 CONSTANT[0]:960 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN2q422k_ple_dilated_conv_addEP13__nv_bfloat16PKS0_S3_S3_S1_S1_ii:
+  REG:39 STACK:104 SHARED:0 LOCAL:0 CONSTANT[0]:952 TEXTURE:0 SURFACE:0 SAMPLER:0
+--
+ Function _ZN2q419k_moe_topk_and_packEPK13__nv_bfloat16PNS_11MoeWorklistEi:
+  REG:40 STACK:128 SHARED:3136 LOCAL:0 CONSTANT[0]:916 TEXTURE:0 SURFACE:0 SAMPLER:0
