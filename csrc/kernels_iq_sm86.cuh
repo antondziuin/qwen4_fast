@@ -2374,7 +2374,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 tree_idx_k[(size_t)b * 128 + d] = (int8_t)q;
                 if (d == 0) tree_idx_sc[b] = sc;
             }
-            if (!is_tree || b <= 3) {
+            if (!is_tree || b == (int)tree->depth[b]) {
                 idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
                 if (d == 0) idx_k_grp_sc_cache[g] = sc;
             }
@@ -2601,7 +2601,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_paged_iq(
                 tree_idx_k[(size_t)b * 128 + d] = (int8_t)q;
                 if (d == 0) tree_idx_sc[b] = sc;
             }
-            if (!is_tree || b <= 3) {
+            if (!is_tree || b == (int)tree->depth[b]) {
                 uint8_t* ipg = idx_page_ptrs[g >> IDX_PAGE_SHIFT];
                 int gloc = g & IDX_PAGE_MASK;
                 reinterpret_cast<int8_t*>(ipg + IDX_PAGE_K_OFF)[(size_t)gloc * 128 + d] = (int8_t)q;

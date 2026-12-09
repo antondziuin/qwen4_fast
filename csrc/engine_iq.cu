@@ -1885,19 +1885,17 @@ struct Qwen4IQEngine {
             if (l % 4 != 3) {
                 int gi = gdn_idx++;
                 bool do_gdn_ov = (!DO_PROF && proj_overlap && exact_path && !(do_ple_async && l == 0));
+                float* ba_dst = is_verify ? d_gdn_ba_save[gi] : d_gdn_ba_f32;
                 prof_tic();
                 if (do_gdn_ov) {
                     CUDA_CHECK(cudaEventRecord(ev_aux_fork, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_aux_fork, 0));
-                    matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, d_gdn_ba_f32, B, true, false, exact_path, stream_aux);
-                    if (is_verify) {
-                        CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream_aux));
-                    }
+                    matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_dst, B, true, false, exact_path, stream_aux);
                     CUDA_CHECK(cudaEventRecord(ev_aux_join, stream_aux));
                     matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, d_gdn_qkvz, B, false, false, exact_path);
                 } else {
                     matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, d_gdn_qkvz, B, false, false, exact_path);
-                    matmul_iq(lw.gdn_ba,   d_mixed, d_q8_2048, d_gdn_ba_f32, B, true, false, exact_path);
+                    matmul_iq(lw.gdn_ba,   d_mixed, d_q8_2048, ba_dst,     B, true, false, exact_path);
                 }
                 prof_toc(StageProfiler::S_GDN_PROJ);
                 prof_tic();
@@ -1911,7 +1909,7 @@ struct Qwen4IQEngine {
                         d_gdn_qkvz, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
                     if (do_gdn_ov) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
                     k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
-                        d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                         d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
                     k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
                         d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
@@ -1922,18 +1920,12 @@ struct Qwen4IQEngine {
                             d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
                             is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg,
                             is_verify ? d_gdn_qkvz_save[gi] : nullptr);
-                        if (is_verify && !do_gdn_ov) {
-                            CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-                        }
                     } else {
                         k_gdn_conv1d_silu_fast_iq<<<64, 128, 0, stream>>>(
                             d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi],
                             is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, tree_arg);
                         if (is_verify) {
                             CUDA_CHECK(cudaMemcpyAsync(d_gdn_qkvz_save[gi], d_gdn_qkvz, (size_t)B * 12288 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                            if (!do_gdn_ov) {
-                                CUDA_CHECK(cudaMemcpyAsync(d_gdn_ba_save[gi], d_gdn_ba_f32, (size_t)B * 64 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-                            }
                         }
                     }
                     if (do_gdn_ov) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_aux_join, 0));
@@ -1942,7 +1934,7 @@ struct Qwen4IQEngine {
                         int n_ch  = (B + 63) / 64;
                         int C_pad = n_ch * 64;
                         k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
-                            d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                             d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
                         k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
                             d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
@@ -1950,19 +1942,19 @@ struct Qwen4IQEngine {
                     } else if (gdn_v2) {
                         if (tree_arg != nullptr) {
                             k_gdn_recurrence_v2_iq<true><<<dim3(32, 8), 256, 0, stream>>>(
-                                d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                                 d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi],
                                 d_gdn_core, B, tree_arg);
                         } else {
                             k_gdn_recurrence_v2_iq<false><<<dim3(32, 8), 256, 0, stream>>>(
-                                d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                                 d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi],
                                 d_gdn_core, B, nullptr);
                         }
                     } else {
                         // Wave 2: Read-only GDN verify (state_out=nullptr) eliminates 120 MB/step global writes + 60 MiB VRAM!
                         k_gdn_recurrence_iq<<<dim3(32, 16), 128, 0, stream>>>(
-                            d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_qkvz, ba_dst, lw.gdn_neg_A, lw.gdn_dt_bias,
                             d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi], nullptr,
                             d_gdn_core, B, tree_arg);
                     }
