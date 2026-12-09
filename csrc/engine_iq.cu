@@ -332,7 +332,8 @@ struct Qwen4IQEngine {
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
-    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + zero-contention warp-agg TopK-512 & float4 Pass-4
+    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + 256B anti-aliased scores_stride
+    bool  qsa_kv_v2           = true; // Phase 9 (Exp 9.2): dim3(2, B) L2-coupled KV heads + PRMT/HMUL2 fast int8->half2 KV dequant in QSA prefill
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     void* d_cublas_ws = nullptr;
@@ -2296,28 +2297,34 @@ struct Qwen4IQEngine {
                                 k_qsa_union_remap_iq<<<1, 512, 0, stream>>>(tk_q, g_scr, pos_ptr, pos_imm + q0, qb, max_u, 32768, nullptr);
                                 if (kv_mode == 0) {
                                     k_qsa_gather_unique_kv_iq<0><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
-                                    if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_gathered_iq<0, true> <<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
-                                    else              k_qsa_gqa8_f16tc_gathered_iq<0, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_gathered_iq<0, true,  true> <<<dim3(2, qb, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_gathered_iq<0, true,  false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else                           k_qsa_gqa8_f16tc_gathered_iq<0, false, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
                                 } else if (kv_mode == 1) {
                                     k_qsa_gather_unique_kv_iq<1><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
-                                    if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_gathered_iq<1, true> <<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
-                                    else              k_qsa_gqa8_f16tc_gathered_iq<1, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_gathered_iq<1, true,  true> <<<dim3(2, qb, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_gathered_iq<1, true,  false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else                           k_qsa_gqa8_f16tc_gathered_iq<1, false, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
                                 } else {
                                     k_qsa_gather_unique_kv_iq<2><<<dim3(256, 2), 128, 0, stream>>>(kv_ptrs, g_scr, nullptr);
-                                    if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_gathered_iq<2, true> <<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
-                                    else              k_qsa_gqa8_f16tc_gathered_iq<2, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_gathered_iq<2, true,  true> <<<dim3(2, qb, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_gathered_iq<2, true,  false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
+                                    else                           k_qsa_gqa8_f16tc_gathered_iq<2, false, false><<<dim3(qb, 2, n_splits), 128, 0, stream>>>(d_q_rot + (size_t)q0 * 16 * 256, kv_ptrs, tk_q, g_scr, d_part_O + (size_t)q0 * 16 * n_splits * 256, d_part_m + (size_t)q0 * 16 * n_splits, d_part_l + (size_t)q0 * 16 * n_splits, pos_ptr, pos_imm + q0, n_splits);
                                 }
                             }
                         } else {
                             if (kv_mode == 0) {
-                                if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_paged_iq<0, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                                else              k_qsa_gqa8_f16tc_paged_iq<0, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_paged_iq<0, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_paged_iq<0, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else                           k_qsa_gqa8_f16tc_paged_iq<0, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                             } else if (kv_mode == 1) {
-                                if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_paged_iq<1, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                                else              k_qsa_gqa8_f16tc_paged_iq<1, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_paged_iq<1, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_paged_iq<1, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else                           k_qsa_gqa8_f16tc_paged_iq<1, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                             } else {
-                                if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_paged_iq<2, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                                else              k_qsa_gqa8_f16tc_paged_iq<2, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_paged_iq<2, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_paged_iq<2, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                                else                           k_qsa_gqa8_f16tc_paged_iq<2, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, kv_ptrs, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                             }
                         }
                     } else if (qsa_gather && use_sparse && B >= 2 && B <= 128 && d_pf_W_bf16 != nullptr) {
@@ -2357,14 +2364,17 @@ struct Qwen4IQEngine {
                     if (!is_verify && B >= 64) {
                         // Wave 4: GQA-8 FP16-TC Attention (3.23x faster prefill QSA across BF16/INT8/INT4 KV!)
                         if (kv_mode == 0) {
-                            if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_iq<0, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                            else              k_qsa_gqa8_f16tc_iq<0, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_iq<0, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_iq<0, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else                           k_qsa_gqa8_f16tc_iq<0, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                         } else if (kv_mode == 1) {
-                            if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_iq<1, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                            else              k_qsa_gqa8_f16tc_iq<1, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_iq<1, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_iq<1, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else                           k_qsa_gqa8_f16tc_iq<1, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                         } else {
-                            if (qsa_f16tc_v2) k_qsa_gqa8_f16tc_iq<2, true> <<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
-                            else              k_qsa_gqa8_f16tc_iq<2, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            if (qsa_f16tc_v2 && qsa_kv_v2) k_qsa_gqa8_f16tc_iq<2, true,  true> <<<dim3(2, B, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else if (qsa_f16tc_v2)         k_qsa_gqa8_f16tc_iq<2, true,  false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
+                            else                           k_qsa_gqa8_f16tc_iq<2, false, false><<<dim3(B, 2, n_splits), 128, 0, stream>>>(d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg, d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits);
                         }
                     } else {
                         if (kv_mode == 0) {
@@ -3541,7 +3551,8 @@ int main(int argc, char** argv) {
     bool  pf_half_fuse        = true; // Phase 8 (Exp 8.3c): bit-exact half->bf16 fusion in prefill consumers (-270 launches, -2.4 GB/chunk!)
     bool  bf16_mmv512         = true; // Phase 8 (Exp 8.4b): 512-block 1row_256 MMV for DFlash2 [512,2048] BF16 conv_proj (16x more blocks!)
     bool  idx_batch64         = true; // Phase 8 (Exp 8.5): adaptive idx_batch=64 (<=256K) / 32 (512K) / 16 (1M) in dynamic_ctx (4x fewer QSA indexer passes!)
-    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + zero-contention warp-agg TopK-512 & float4 Pass-4
+    bool  qsa_idx_v2          = true; // Phase 9 (Exp 9.1): L2-tiled (n_q8, n_sp) QSA indexer + 256B anti-aliased scores_stride
+    bool  qsa_kv_v2           = true; // Phase 9 (Exp 9.2): dim3(2, B) L2-coupled KV heads + PRMT/HMUL2 fast int8->half2 KV dequant in QSA prefill
     float moe_topk_thresh = 1.0f; // 1.0 = exact Top-8; <1.0 = entropy-gated dynamic Top-K (Exp 5)
     int   moe_min_k       = 8;    // minimum active experts per token when moe_topk_thresh < 1.0
     float cvec_scale = 1.0f;
@@ -3611,6 +3622,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-bf16-mmv512")    bf16_mmv512   = false;
         else if (a == "--no-idx-batch64")    idx_batch64   = false;
         else if (a == "--no-qsa-idx-v2")     qsa_idx_v2    = false;
+        else if (a == "--no-qsa-kv-v2")      qsa_kv_v2     = false;
         else if (a == "--moe-topk-thresh") moe_topk_thresh = std::stof(next());
         else if (a == "--moe-min-k")       moe_min_k       = std::stoi(next());
         else if (a == "--mode")            mode         = next();
@@ -3672,6 +3684,7 @@ int main(int argc, char** argv) {
     eng.bf16_mmv512     = bf16_mmv512;
     eng.idx_batch64     = idx_batch64;
     eng.qsa_idx_v2      = qsa_idx_v2;
+    eng.qsa_kv_v2       = qsa_kv_v2;
     eng.moe_topk_thresh = moe_topk_thresh;
     eng.moe_min_k       = moe_min_k;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
